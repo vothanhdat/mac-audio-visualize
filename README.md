@@ -154,6 +154,21 @@ two-stage resonators, and transient assistance have been removed. Old DFT
 profiles migrate to the resonator bank; obsolete fields are ignored when loading
 and omitted on the next settings save. Other saved settings are retained.
 
+Choose **UI → Render mode → Spiral** to wrap the spectrum clockwise from the
+lowest frequency near the center to the highest near the edge. Enable **Bass
+outside** to start at the edge and wind inward toward treble. A4 (440 Hz)
+sits at 12 o’clock in either direction. Set **Frequency per turn** to **2×**
+(the default), **4×**, or **8×** for one, two, or three octaves per revolution.
+Bars fill their frequency intervals and grow equally inward and outward from the curve. In
+stereo mirror mode, left and right channel bars sit side by side. **Bar width
+target** sets the average bar width along the visible spiral. **Bar height
+scale** adjusts radial height from 25% to 1000%, with 100% as the default.
+At high scales, bars can overlap neighboring turns. **Low diameter**, **Middle
+diameter**, and **High diameter** shape the curve at the ends and logarithmic
+midpoint of the displayed frequency range. Values are percentages of the
+available diameter. **Reset diameters** restores the default curve. These
+settings are saved with the profile.
+
 **UI → Colors** sets the spectrum's color gradient across the frequency axis,
 used by bars, peaks, glows, and 3D faces. Choose **Default** (blue → teal →
 pink), **Fire**, **Ocean**, **Sunset**, **Forest**, **Monochrome**, or **Custom**.
@@ -218,14 +233,37 @@ can add up to three visual frames of FFT response delay.
 
 - The CoreAudio callback writes synchronized stereo into a preallocated,
   lock-free ring without allocating, locking, analyzing, or calling the GPU.
-- Hybrid mode uses multirate GPU resonators below about 0.091 × sample rate,
-  then half-rate and full-rate CPU FFTs above that boundary. Default FFT sizes
-  are 1,024 and 512 samples with an Asymmetric Kaiser window (β = 8.1).
-  Adaptive matching adjusts FFT levels against reference resonators.
+- Hybrid mode uses multirate GPU resonators below a configurable
+  **Resonator → FFT crossover** (default 4 kHz), then half-rate and full-rate
+  CPU FFTs above it; the /2 FFT covers frequencies up to 0.181 × sample rate.
+  **Crossfade width** (default 1 octave, 0 for a hard switch) runs both
+  analyzers across a band centred on the crossover and blends their levels
+  smoothly over it in log frequency. The FFT bands take the resonators' output
+  decay, so bars hold and fall alike on both sides; before, FFT bars dropped
+  between drum hits while resonator bars held. Default FFT sizes are 1,024 and
+  512 samples with an Asymmetric Kaiser window (β = 8.1).
+  Tones read the same level on both sides of every seam: the resonators divide
+  out their half-band decimators, and the /2 FFT divides out its decimation
+  filter, which is 1.5 dB down at 0.181 × sample rate. Noise does not, because
+  each analyzer reads it in proportion to its noise bandwidth: at 4 kHz a
+  resonator's is about 50 Hz and a 1,024-point /2 FFT bin's 36 Hz, so noise
+  reads 1.5 dB brighter in the resonators; a 512-point /1 bin's bandwidth is
+  four times the /2 bin's, 6 dB brighter. **Adaptive matching** estimates the
+  noise-like share of the energy next to each seam from the FFT bins (median
+  against mean bin power) and moves each FFT band that fraction of the way to
+  the noise match: hi-hats and cymbals pull it fully, sustained notes not at
+  all. The tuning panel shows both offsets for the current settings. This
+  replaces the comparison against three reference resonators, which read
+  neighbouring partials' skirts and ringing tails as level errors. In
+  simulated fast music it left the tallest bars 4–6 dB apart at the resonator
+  seam and 4–10 dB apart at the /2 → /1 seam; matching noise share keeps them
+  within about 1.3 dB.
 - The resonator bank processes newly captured samples. Frequency-dependent Q
   varies smoothly between 50 Hz and 10 kHz. Its output envelope has configurable
   decay and peak/decay ordering. Optional multirate processing, a fifth /16 stage,
-  and timestamp alignment remain available.
+  and timestamp alignment remain available. Multirate resonators divide out
+  the half-band decimators' passband loss, which was 1–2 dB just below each
+  stage boundary (0.0205, 0.041, 0.091, and 0.181 × sample rate).
   Phase-corrected magnitude accounts for the finite filter history after reset,
   then uses the settled response. It preserves the resonator's natural attack
   instead of normalizing it away. Very short, poorly conditioned histories blend
@@ -263,6 +301,41 @@ can add up to three visual frames of FFT response delay.
   It does not measure velocity. Fractional delay interpolates displacement before
   squaring; its response can still vary during transients or for off-center tones.
   It shares the on-demand quarter-cycle history and its timing tradeoff.
+- **Resonator cascade (per note)** is an experimental CPU analyzer on a fixed
+  note grid tuned to A4 = 440 Hz. **Bins per note** sets its resolution: 1
+  (semitones), 2 (half-semitones), 4 (quarter-tones), or 8 (eighth-tones); each
+  grid has a bin on every note. Eight per note costs about 20% more CPU than
+  four, and below about 100 Hz the resonators are too wide to resolve it. Each
+  note measures its bins from the residual, then subtracts one resonator centred
+  on the note before passing the rest to the next note. A tone therefore no longer reaches
+  the notes processed after it. **Cascade direction** picks the order:
+  - **High → low** gives each tone a steep edge below it and keeps today's
+    upper tail, revealing quieter notes just under louder ones. Lower notes run
+    at /2 … /16 rates through the resonator bank's half-band decimators.
+  - **Low → high** gives a steep edge above and keeps the lower tail, revealing
+    quieter notes just over louder ones, such as a melody over bass. It runs at
+    the full rate, because its residual flows up to notes that need the full band.
+  - **Both** runs the two chains and merges each bin's two readings: steep
+    edges on both sides. Attack leakage, which each chain sends only one way,
+    is hidden by the other. **Combine** picks the merge. **Minimum** keeps the
+    lower reading and gives the deepest edges, but noise-like sound reads about
+    1.6 dB low because the chains' readings dip independently. **Soft minimum**,
+    `√2·a·b / √(a² + b²)`, passes agreeing readings unchanged and lets a much
+    lower one win with 3 dB to spare: edges are 3 dB shallower, and noise reads
+    about 0.5 dB low with less flicker than either chain alone.
+
+  An in-tune note falls about 40–55 dB one semitone past its steep edge instead
+  of 4–20 dB. Off-pitch tones get a shallower edge: roughly 7–31 dB at the
+  default 1-semitone subtraction bandwidth. The cascade is linear, so each bin's
+  steady-state loss is computed when the grid is built and divided out. Each
+  grid bin owns half a step either side of its centre, and a bar shows the
+  strongest bin whose slice it touches, so peaks never read low because a bar
+  falls between grid points. Where bars are denser than the grid this draws
+  steps one grid bin wide. Per channel at 4 bins per note, high → low costs about
+  0.4% of one CPU core, low → high 1.4%, and both 1.8%. Very wide subtraction (above about 1.5
+  semitones) steals bass energy and moves peaks toward the direction of travel.
+  High Q at 10 kHz leaves gaps between grid bins, so a tone between two bins
+  can read up to about 10 dB low at 4 bins per note, and more on coarser grids.
 - Standalone 3-band and 5-band FFT modes and the auditory ERB analyzer remain
   selectable. FFT modes expose band sizes, decimation, crossover frequencies,
   and normalized Hann, Half-Hann, Half-Blackman, Kaiser, or Flanagan windows.

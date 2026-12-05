@@ -2,6 +2,7 @@ mod frame_link;
 mod gpu;
 mod hybrid_matcher;
 mod multirate_fft;
+mod resonator_cascade;
 mod resonator_resampler;
 mod window_state;
 

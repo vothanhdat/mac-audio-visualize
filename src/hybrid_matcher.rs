@@ -1,99 +1,57 @@
-use std::f32::consts::PI;
+//! Level matching across hybrid mode's seams.
+//!
+//! Tones already read the same level on both sides of every seam: the
+//! resonators and the /2 FFT divide out their decimation filters, and both
+//! analyzers are calibrated for an on-centre tone. Noise is different: each
+//! analyzer reads it in proportion to its noise bandwidth, so the side with
+//! the wider bandwidth shows noise brighter. No single gain matches both.
+//!
+//! The matcher therefore does not compare levels directly; instantaneous
+//! comparisons are dominated by ringing tails and by neighbouring partials'
+//! skirts, which differ greatly between a resonator and an FFT bin. It
+//! estimates the noise-like share of the energy next to each seam and moves the
+//! FFT band that fraction of the way from the tone calibration toward the
+//! noise calibration.
 
 use crate::multirate_fft::MultirateConfig;
 
-const SILENCE_GATE_DB: f32 = -75.0;
+/// Regions narrower than this are widened around their centre, so the median
+/// below always has enough bins to separate noise from partials.
+const MIN_REGION_BINS: usize = 9;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HybridMatchConfig {
-    pub frequencies_hz: [f32; 6],
-    pub q_50_hz: f32,
-    pub q_10_khz: f32,
+    /// FFT band shown just above the resonator crossover: 0 = /2, 1 = /1.
+    pub first_band: usize,
+    /// Whether the /1 band sits above the /2 band and is matched to it.
+    pub chained: bool,
+    /// How much brighter (dB) noise reads below each seam than above it:
+    /// `[resonators vs first FFT band, /2 vs /1 FFT]`.
+    pub noise_offsets_db: [f32; 2],
+    /// Frequency span measured for each seam, in that seam's upper FFT band.
+    pub regions_hz: [[f32; 2]; 2],
     pub adapt_seconds: f32,
     pub max_correction_db: f32,
-}
-
-#[derive(Clone, Copy, Default)]
-struct ReferenceResonator {
-    oscillator: [f32; 2],
-    value: [f32; 2],
-}
-
-impl ReferenceResonator {
-    fn reset(&mut self) {
-        self.oscillator = [1.0, 0.0];
-        self.value = [0.0, 0.0];
-    }
-
-    fn process(&mut self, samples: &[f32], frequency: f32, q: f32, sample_rate: f32) {
-        let phase = 2.0 * PI * frequency / sample_rate;
-        let rotation = [phase.cos(), -phase.sin()];
-        let damping = (-PI * frequency / (q.max(0.01) * sample_rate)).exp();
-        for &sample in samples {
-            let mixed = [self.oscillator[0] * sample, self.oscillator[1] * sample];
-            self.value[0] = damping * self.value[0] + (1.0 - damping) * mixed[0];
-            self.value[1] = damping * self.value[1] + (1.0 - damping) * mixed[1];
-            self.oscillator = [
-                self.oscillator[0] * rotation[0] - self.oscillator[1] * rotation[1],
-                self.oscillator[0] * rotation[1] + self.oscillator[1] * rotation[0],
-            ];
-        }
-        let length = (self.oscillator[0] * self.oscillator[0]
-            + self.oscillator[1] * self.oscillator[1])
-            .sqrt()
-            .max(0.000_001);
-        self.oscillator[0] /= length;
-        self.oscillator[1] /= length;
-    }
-
-    fn magnitude(self) -> f32 {
-        2.0 * (self.value[0] * self.value[0] + self.value[1] * self.value[1]).sqrt()
-    }
 }
 
 #[derive(Default)]
 pub struct HybridBandMatcher {
     config: Option<HybridMatchConfig>,
-    references: [ReferenceResonator; 3],
-    half_correction_db: f32,
-    full_relative_db: f32,
-    elapsed_since_update: f32,
+    /// Running averages of noise-like and total bin power for each seam.
+    noise_power: [f64; 2],
+    total_power: [f64; 2],
 }
 
 impl HybridBandMatcher {
-    pub fn reset(&mut self, config: HybridMatchConfig, history: &[f32], sample_rate: f32) {
-        self.config = Some(config);
-        self.half_correction_db = 0.0;
-        self.full_relative_db = 0.0;
-        self.elapsed_since_update = 0.0;
-        for (index, reference) in self.references.iter_mut().enumerate() {
-            reference.reset();
-            reference.process(
-                history,
-                config.frequencies_hz[index],
-                q_at(config, config.frequencies_hz[index]),
-                sample_rate,
-            );
-        }
+    pub fn reset(&mut self, config: HybridMatchConfig) {
+        *self = Self {
+            config: Some(config),
+            ..Self::default()
+        };
     }
 
     pub fn requires_reset(&self, config: HybridMatchConfig) -> bool {
         self.config != Some(config)
-    }
-
-    pub fn ingest(&mut self, samples: &[f32], sample_rate: f32) {
-        let Some(config) = self.config else {
-            return;
-        };
-        for (index, reference) in self.references.iter_mut().enumerate() {
-            reference.process(
-                samples,
-                config.frequencies_hz[index],
-                q_at(config, config.frequencies_hz[index]),
-                sample_rate,
-            );
-        }
-        self.elapsed_since_update += samples.len() as f32 / sample_rate;
     }
 
     pub fn update(
@@ -106,121 +64,111 @@ impl HybridBandMatcher {
         let Some(config) = self.config else {
             return;
         };
-        let elapsed_seconds = elapsed_seconds.max(self.elapsed_since_update);
-        self.elapsed_since_update = 0.0;
-        let alpha = 1.0 - (-elapsed_seconds / config.adapt_seconds.max(0.01)).exp();
-        let mut half_error_sum = 0.0;
-        let mut half_weight_sum = 0.0;
-        for (index, reference) in self.references.iter().enumerate() {
-            if let Some(half_magnitude) = fft_magnitude_at(
+        let alpha = f64::from(1.0 - (-elapsed_seconds / config.adapt_seconds.max(0.01)).exp());
+        let seam_count = if config.chained { 2 } else { 1 };
+        for seam in 0..seam_count {
+            let band = if seam == 0 { config.first_band } else { 1 };
+            let Some((noise, total)) = noise_and_total_power(
                 magnitudes,
                 fft_config,
-                0,
-                config.frequencies_hz[index],
+                band,
+                config.regions_hz[seam],
                 sample_rate,
-            ) {
-                let resonator_db = magnitude_db(reference.magnitude());
-                let half_db = magnitude_db(half_magnitude);
-                let weight = comparison_weight(resonator_db.min(half_db));
-                half_error_sum += (resonator_db - half_db) * weight;
-                half_weight_sum += weight;
-            }
+            ) else {
+                continue;
+            };
+            // Both averages decay together through silence, so their ratio
+            // keeps describing the last audible material.
+            self.noise_power[seam] += (noise - self.noise_power[seam]) * alpha;
+            self.total_power[seam] += (total - self.total_power[seam]) * alpha;
         }
-        if half_weight_sum > 0.0001 {
-            let target = (half_error_sum / half_weight_sum)
-                .clamp(-config.max_correction_db, config.max_correction_db);
-            self.half_correction_db += (target - self.half_correction_db) * alpha;
-            self.half_correction_db = self
-                .half_correction_db
-                .clamp(-config.max_correction_db, config.max_correction_db);
-        }
+    }
 
-        let mut crossover_error_sum = 0.0;
-        let mut crossover_weight_sum = 0.0;
-        for &frequency in &config.frequencies_hz[3..] {
-            if let (Some(half_magnitude), Some(full_magnitude)) = (
-                fft_magnitude_at(magnitudes, fft_config, 0, frequency, sample_rate),
-                fft_magnitude_at(magnitudes, fft_config, 1, frequency, sample_rate),
-            ) {
-                let half_db = magnitude_db(half_magnitude);
-                let full_db = magnitude_db(full_magnitude);
-                let weight = comparison_weight(half_db.min(full_db));
-                crossover_error_sum += (half_db - full_db) * weight;
-                crossover_weight_sum += weight;
+    /// Share of the averaged energy next to each seam that is noise-like.
+    pub fn noise_fractions(&self) -> [f32; 2] {
+        std::array::from_fn(|seam| {
+            if self.total_power[seam] > 1.0e-24 {
+                (self.noise_power[seam] / self.total_power[seam]).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
             }
-        }
-        if crossover_weight_sum > 0.0001 {
-            let target_relative = (crossover_error_sum / crossover_weight_sum)
-                .clamp(-config.max_correction_db, config.max_correction_db);
-            self.full_relative_db += (target_relative - self.full_relative_db) * alpha;
-            self.full_relative_db = self
-                .full_relative_db
-                .clamp(-config.max_correction_db, config.max_correction_db);
-        }
+        })
     }
 
     pub fn corrections_db(&self) -> [f32; 4] {
-        let full_correction = (self.half_correction_db + self.full_relative_db).clamp(
-            self.config.map_or(0.0, |config| -config.max_correction_db),
-            self.config.map_or(0.0, |config| config.max_correction_db),
-        );
-        [
-            self.half_correction_db,
-            self.half_correction_db,
-            full_correction,
-            full_correction,
-        ]
+        let Some(config) = self.config else {
+            return [0.0; 4];
+        };
+        let limit = config.max_correction_db;
+        let fractions = self.noise_fractions();
+        let first = (fractions[0] * config.noise_offsets_db[0]).clamp(-limit, limit);
+        let (half, full) = if config.first_band == 0 {
+            let full = if config.chained {
+                first + fractions[1] * config.noise_offsets_db[1]
+            } else {
+                first
+            };
+            (first, full.clamp(-limit, limit))
+        } else {
+            (first, first)
+        };
+        [half, half, full, full]
     }
 
     pub fn clear(&mut self) {
-        self.config = None;
-        self.half_correction_db = 0.0;
-        self.full_relative_db = 0.0;
-        self.elapsed_since_update = 0.0;
+        *self = Self::default();
     }
 }
 
-fn q_at(config: HybridMatchConfig, frequency: f32) -> f32 {
-    let t = ((frequency.sqrt() - 50.0_f32.sqrt()) / (10_000.0_f32.sqrt() - 50.0_f32.sqrt()))
-        .clamp(0.0, 1.0);
-    config.q_50_hz + (config.q_10_khz - config.q_50_hz) * t
-}
-
-fn magnitude_db(magnitude: f32) -> f32 {
-    20.0 * magnitude.max(0.000_001).log10()
-}
-
-fn comparison_weight(db: f32) -> f32 {
-    let normalized = ((db - SILENCE_GATE_DB) / 20.0).clamp(0.0, 1.0);
-    normalized * normalized * (3.0 - 2.0 * normalized)
-}
-
-fn fft_magnitude_at(
+/// Mean bin power in a region, and the part of it a noise floor explains.
+///
+/// The power of a noise-filled bin is exponentially distributed, whose median
+/// is `ln 2` times its mean. Partials occupy few bins and leave the median
+/// near the noise floor, so `median / ln 2` estimates the noise power per bin
+/// whatever the partials do, while transients such as cymbals, which fill
+/// every bin, count as noise.
+fn noise_and_total_power(
     magnitudes: &[f32],
     config: MultirateConfig,
     band: usize,
-    frequency: f32,
+    region_hz: [f32; 2],
     sample_rate: f32,
-) -> Option<f32> {
+) -> Option<(f64, f64)> {
     if band >= config.band_count {
         return None;
     }
     let size = config.fft_sizes[band];
-    let effective_rate = sample_rate / config.decimations[band] as f32;
-    if size < 2 || frequency >= effective_rate * 0.5 {
+    let effective_rate = sample_rate / config.decimations[band].max(1) as f32;
+    let last_bin = size / 2;
+    if size < 64 {
         return None;
+    }
+    let to_bin = |frequency: f32| frequency * size as f32 / effective_rate;
+    let (mut low, mut high) = (
+        to_bin(region_hz[0].min(region_hz[1])).ceil().max(1.0) as usize,
+        to_bin(region_hz[0].max(region_hz[1])).floor() as usize,
+    );
+    high = high.min(last_bin - 1);
+    if low > high || high + 1 - low < MIN_REGION_BINS {
+        let centre =
+            ((low + high) / 2).clamp(MIN_REGION_BINS / 2 + 1, last_bin - 1 - MIN_REGION_BINS / 2);
+        low = centre - MIN_REGION_BINS / 2;
+        high = centre + MIN_REGION_BINS / 2;
     }
     let offset: usize = config.fft_sizes[..band]
         .iter()
         .map(|size| size / 2 + 1)
         .sum();
-    let fractional_bin = frequency * size as f32 / effective_rate;
-    let lower = (fractional_bin.floor() as usize).min(size / 2);
-    let upper = (lower + 1).min(size / 2);
-    let blend = fractional_bin.fract();
-    let low = *magnitudes.get(offset + lower)?;
-    let high = *magnitudes.get(offset + upper)?;
-    Some(low + (high - low) * blend)
+    let mut powers: Vec<f64> = magnitudes
+        .get(offset + low..=offset + high)?
+        .iter()
+        .map(|&magnitude| f64::from(magnitude) * f64::from(magnitude))
+        .collect();
+    let total = powers.iter().sum::<f64>() / powers.len() as f64;
+    let middle = powers.len() / 2;
+    let (_, median, _) = powers.select_nth_unstable_by(middle, f64::total_cmp);
+    let noise = (*median / std::f64::consts::LN_2).min(total);
+    Some((noise, total))
 }
 
 #[cfg(test)]
@@ -228,43 +176,161 @@ mod tests {
     use super::{HybridBandMatcher, HybridMatchConfig};
     use crate::multirate_fft::{MultirateConfig, MultirateFft};
 
-    #[test]
-    fn matcher_moves_corrections_toward_reference_levels() {
-        let sample_rate = 44_100.0;
-        let history: Vec<f32> = (0..16_384)
-            .map(|index| {
-                let phase_0 = 2.0 * std::f32::consts::PI * 4500.0 * index as f32 / sample_rate;
-                let phase_1 = 2.0 * std::f32::consts::PI * 7800.0 * index as f32 / sample_rate;
-                0.2 * phase_0.sin() + 0.2 * phase_1.sin()
-            })
-            .collect();
-        let fft_config = MultirateConfig {
+    const SAMPLE_RATE: f32 = 44_100.0;
+    const FRAME: usize = 735;
+
+    struct Noise(u64);
+
+    impl Noise {
+        /// Uniform in [-1, 1).
+        fn next(&mut self) -> f32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((self.0 >> 40) as f32 / (1_u64 << 24) as f32) * 2.0 - 1.0
+        }
+    }
+
+    fn tone(frequency: f32, index: usize) -> f32 {
+        (std::f32::consts::TAU * frequency * index as f32 / SAMPLE_RATE).sin()
+    }
+
+    fn fft_config() -> MultirateConfig {
+        MultirateConfig {
             band_count: 2,
             fft_sizes: [1024, 512, 0, 0, 0],
             decimations: [2, 1, 1, 1, 1],
-            window_kind: 0,
-            kaiser_beta: 8.0,
+            window_kind: 3,
+            kaiser_beta: 8.1,
             flanagan_alpha: 8.0,
-        };
-        let match_config = HybridMatchConfig {
-            frequencies_hz: [4500.0, 4700.0, 4900.0, 7400.0, 7800.0, 8000.0],
-            q_50_hz: 10.0,
-            q_10_khz: 300.0,
+            compensate_decimation: true,
+        }
+    }
+
+    fn match_config() -> HybridMatchConfig {
+        HybridMatchConfig {
+            first_band: 0,
+            chained: true,
+            noise_offsets_db: [1.5, -6.0],
+            regions_hz: [[2828.0, 5657.0], [6335.0, 10057.0]],
             adapt_seconds: 1.0,
             max_correction_db: 12.0,
-        };
-        let mut fft = MultirateFft::default();
-        fft.reset(fft_config, &history);
-        let mut magnitudes = fft.analyze_if_due(true, 1).unwrap().to_vec();
-        for magnitude in &mut magnitudes[..=fft_config.fft_sizes[0] / 2] {
-            *magnitude *= 10.0;
         }
+    }
+
+    /// Run the matcher at 60 frames per second and return the noise fractions
+    /// it settles on, with the largest swing of the first correction seen
+    /// over the last half of the signal.
+    fn settle(audio: &[f32]) -> ([f32; 2], f32) {
+        let mut fft = MultirateFft::default();
+        fft.reset(fft_config(), &[]);
         let mut matcher = HybridBandMatcher::default();
-        matcher.reset(match_config, &history, sample_rate);
-        matcher.update(&magnitudes, fft_config, sample_rate, 1.0);
-        let corrections = matcher.corrections_db();
-        assert!(corrections[0] < 0.0);
-        assert_eq!(corrections[0], corrections[1]);
-        assert_eq!(corrections[2], corrections[3]);
+        matcher.reset(match_config());
+        let (mut lowest, mut highest) = (f32::MAX, f32::MIN);
+        let frames = audio.len() / FRAME;
+        for (frame, block) in audio.chunks_exact(FRAME).enumerate() {
+            fft.ingest(block);
+            let magnitudes = fft.analyze_if_due(false, 1).unwrap();
+            matcher.update(
+                magnitudes,
+                fft_config(),
+                SAMPLE_RATE,
+                FRAME as f32 / SAMPLE_RATE,
+            );
+            if frame >= frames / 2 {
+                let correction = matcher.corrections_db()[0];
+                lowest = lowest.min(correction);
+                highest = highest.max(correction);
+            }
+        }
+        (matcher.noise_fractions(), highest - lowest)
+    }
+
+    fn seconds(seconds: f32) -> usize {
+        (seconds * SAMPLE_RATE) as usize
+    }
+
+    #[test]
+    fn steady_tones_keep_the_tone_calibration() {
+        for frequency in [3000.0, 4013.0, 4600.0, 5300.0] {
+            let audio: Vec<f32> = (0..seconds(6.0))
+                .map(|index| 0.2 * tone(frequency, index) + 0.2 * tone(8000.0, index))
+                .collect();
+            let (fractions, _) = settle(&audio);
+            assert!(fractions[0] < 0.08, "{frequency} Hz: {fractions:?}");
+            assert!(fractions[1] < 0.08, "{frequency} Hz: {fractions:?}");
+        }
+    }
+
+    #[test]
+    fn white_noise_moves_to_the_noise_calibration() {
+        let mut noise = Noise(7);
+        let audio: Vec<f32> = (0..seconds(6.0)).map(|_| 0.2 * noise.next()).collect();
+        let (fractions, swing) = settle(&audio);
+        assert!(
+            fractions.iter().all(|&fraction| fraction > 0.9),
+            "{fractions:?}"
+        );
+        let mut matcher = HybridBandMatcher::default();
+        matcher.reset(match_config());
+        matcher.noise_power = [1.0; 2];
+        matcher.total_power = [1.0; 2];
+        assert_eq!(matcher.corrections_db(), [1.5, 1.5, -4.5, -4.5]);
+        assert!(swing < 0.3, "{swing} dB");
+    }
+
+    #[test]
+    fn fast_hi_hats_count_as_noise_and_fast_plucks_as_tones() {
+        // Sixteenth-note hi-hats at 120 BPM: 15 ms bursts every 125 ms.
+        let mut noise = Noise(11);
+        let period = seconds(0.125);
+        let hats: Vec<f32> = (0..seconds(8.0))
+            .map(|index| {
+                let age = (index % period) as f32 / SAMPLE_RATE;
+                0.6 * noise.next() * (-age / 0.015).exp()
+            })
+            .collect();
+        let (fractions, swing) = settle(&hats);
+        assert!(
+            fractions.iter().all(|&fraction| fraction > 0.8),
+            "{fractions:?}"
+        );
+        assert!(swing < 0.4, "hats swing {swing} dB");
+
+        // Plucked notes at random pitches every 100 ms, 40 ms decay.
+        let period = seconds(0.1);
+        let mut pitch = 4000.0;
+        let plucks: Vec<f32> = (0..seconds(8.0))
+            .map(|index| {
+                if index % period == 0 {
+                    pitch = 4000.0 + 1000.0 * noise.next();
+                }
+                let age = (index % period) as f32 / SAMPLE_RATE;
+                0.4 * tone(pitch, index) * (-age / 0.04).exp()
+            })
+            .collect();
+        let (fractions, swing) = settle(&plucks);
+        assert!(fractions[0] < 0.25, "{fractions:?}");
+        assert!(swing < 0.4, "plucks swing {swing} dB");
+    }
+
+    #[test]
+    fn corrections_stay_within_the_limit_and_follow_the_first_band() {
+        let mut matcher = HybridBandMatcher::default();
+        assert_eq!(matcher.corrections_db(), [0.0; 4]);
+        let config = HybridMatchConfig {
+            first_band: 1,
+            chained: false,
+            noise_offsets_db: [9.0, -6.0],
+            max_correction_db: 4.0,
+            ..match_config()
+        };
+        matcher.reset(config);
+        matcher.noise_power = [1.0, 1.0];
+        matcher.total_power = [1.0, 1.0];
+        assert_eq!(matcher.corrections_db(), [4.0; 4]);
+        matcher.clear();
+        assert_eq!(matcher.corrections_db(), [0.0; 4]);
     }
 }

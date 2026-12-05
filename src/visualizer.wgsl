@@ -28,13 +28,18 @@ struct RenderChannelParams {
     volume_stage_count: f32,
     // 0 blends linear RGB, 1 blends hue, saturation and lightness.
     palette_blend: f32,
-    _padding_1: f32,
-    _padding_2: f32,
+    spiral_octaves_per_turn: f32,
+    spiral_top_padding: f32,
     // The four segments between neighboring color stops, each a start and an
     // end in position order. xyz is linear RGB, or for HSL blending the hue
     // in turns, saturation and lightness; w is the position across the
     // frequency axis (0 to 1).
     palette: array<vec4<f32>, 8>,
+    spiral_bar_height_scale: f32,
+    spiral_low_diameter: f32,
+    spiral_middle_diameter: f32,
+    spiral_high_diameter: f32,
+    bar_top_fade: f32,
 }
 
 @group(0) @binding(7) var<storage, read> spectrum: array<vec4<f32>>;
@@ -583,7 +588,7 @@ const BAR_TOP_FADE_FLOOR = 0.00316228;
 // Easing the position through the fade keeps both ends free of a visible
 // crease, and subtracting the floor makes the far end reach exactly zero.
 fn bar_top_fade(height: f32) -> f32 {
-    let fade = params.db_scale.w;
+    let fade = render_channel.bar_top_fade;
     if (fade <= 0.0001) {
         return 1.0;
     }
@@ -630,6 +635,98 @@ fn fs_main(in: FlatBarOut) -> @location(0) vec4<f32> {
     let top_fade = bar_top_fade(in.uv.y);
     return vec4(in.light * vertical_glow * in.reflection_alpha,
         0.92 * top_fade * in.reflection_alpha);
+}
+
+struct SpiralOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) bar_distance: f32,
+    @location(1) @interpolate(flat) light: vec4<f32>,
+}
+
+fn spiral_diameter(progress: f32) -> f32 {
+    let low = render_channel.spiral_low_diameter;
+    let middle = render_channel.spiral_middle_diameter;
+    let high = render_channel.spiral_high_diameter;
+    let low_interval = middle - low;
+    let high_interval = high - middle;
+    // A shared harmonic-mean slope joins the halves smoothly in either direction.
+    let middle_slope = 2.0 * low_interval * abs(high_interval) / max(abs(high - low), 1e-6);
+    let first_half = progress < 0.5;
+    let t = progress * 2.0 - select(1.0, 0.0, first_half);
+    let start = select(middle, low, first_half);
+    let delta = select(high_interval, low_interval, first_half);
+    let start_slope = select(middle_slope, low_interval, first_half);
+    let end_slope = select(high_interval, middle_slope, first_half);
+    return start + t * (start_slope + t * (3.0 * delta - 2.0 * start_slope - end_slope
+        + t * (start_slope + end_slope - 2.0 * delta)));
+}
+
+@vertex
+fn spiral_vs(
+    @builtin(vertex_index) vertex: u32,
+    @location(0) octave_edges: vec2<f32>,
+    @location(1) bin_edges: vec2<f32>,
+    @location(2) bin: u32,
+) -> SpiralOut {
+    let corners = array<vec2<f32>, 6>(
+        vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0),
+        vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0),
+    );
+    let corner = corners[vertex % 6u];
+    let is_guide = vertex < 6u;
+    let upper = min(params.frequency_range.y, params.sample_rate * 0.48);
+    let span = max(log2(upper / params.frequency_range.x), 0.0001);
+    let octaves_per_turn = render_channel.spiral_octaves_per_turn;
+    let radians_per_octave = 6.28318530718 / octaves_per_turn;
+    let top_padding = render_channel.spiral_top_padding;
+    let center = (params.resolution + vec2(0.0, top_padding)) * 0.5;
+    let outer_radius = max(min(center.x, center.y - top_padding) - 6.0, 0.0);
+    let inner_radius = outer_radius * 0.13;
+    let turn_pitch = (outer_radius - inner_radius) / (span / octaves_per_turn + 0.85);
+    var octaves = select(octave_edges.x, octave_edges.y, corner.x > 0.5);
+    if (!is_guide && render_channel.channel_count >= 1.5) {
+        // Give each channel half of the bin's arc. The two halves meet at
+        // the midpoint and follow the same radial centerline.
+        let channel_edge = select(bin_edges.x, bin_edges.y, render_channel.channel_index >= 0.5);
+        octaves = (octaves + channel_edge) * 0.5;
+    }
+    // Rotate the angle around A4 while keeping radius measured from the low end.
+    let anchor_octaves = log2(440.0 / params.frequency_range.x);
+    let angle = (octaves - anchor_octaves) * radians_per_octave;
+    let base_radius = outer_radius * spiral_diameter(clamp(octaves / span, 0.0, 1.0));
+    var out: SpiralOut;
+    var radius: f32;
+    if (is_guide) {
+        radius = base_radius + (corner.y - 0.5) * 1.1;
+        out.bar_distance = -2.0;
+        out.light = vec4(0.14, 0.23, 0.34, 0.30);
+    } else {
+        let value = spectrum[bin].x;
+        if (value <= 0.0001 || turn_pitch <= 0.0) {
+            out.position = vec4(2.0, 2.0, 0.0, 1.0);
+            return out;
+        }
+
+        // Keep the bar symmetric when its inward edge reaches the center.
+        let half_height = min(turn_pitch * 0.39 * render_channel.spiral_bar_height_scale, base_radius);
+        out.bar_distance = corner.y * 2.0 - 1.0;
+        radius = base_radius + out.bar_distance * value * half_height;
+        let bin_t = f32(bin) / f32(max(params.bin_count - 1u, 1u));
+        let highlight = auxiliary[HIGHLIGHT_OFFSET + bin].w;
+        out.light = vec4(flat_bar_light(bin_t, value, highlight), 0.92);
+    }
+    let pixel = center + radius * vec2(sin(angle), -cos(angle));
+    out.position = vec4(pixel / params.resolution * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0);
+    return out;
+}
+
+@fragment
+fn spiral_fs(in: SpiralOut) -> @location(0) vec4<f32> {
+    if (in.bar_distance < -1.5) {
+        return in.light;
+    }
+    let distance = abs(in.bar_distance);
+    return vec4(in.light.rgb * (1.0 - 0.42 * distance), in.light.a * bar_top_fade(distance));
 }
 
 @vertex

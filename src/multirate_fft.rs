@@ -8,6 +8,9 @@ pub struct MultirateConfig {
     pub window_kind: u32,
     pub kaiser_beta: f32,
     pub flanagan_alpha: f32,
+    /// Divide each bin by its decimation filter's response, so a tone reads
+    /// the same level up to the top of a decimated band.
+    pub compensate_decimation: bool,
 }
 
 pub struct MultirateFft {
@@ -49,6 +52,7 @@ impl MultirateFft {
                     config.window_kind,
                     config.kaiser_beta,
                     config.flanagan_alpha,
+                    config.compensate_decimation,
                 )
             } else {
                 Band::empty()
@@ -92,6 +96,7 @@ impl MultirateFft {
             || current.window_kind != config.window_kind
             || current.kaiser_beta != config.kaiser_beta
             || current.flanagan_alpha != config.flanagan_alpha
+            || current.compensate_decimation != config.compensate_decimation
     }
 
     pub fn analyze_if_due(&mut self, force: bool, display_divisor: u32) -> Option<&[f32]> {
@@ -124,8 +129,14 @@ impl MultirateFft {
                 magnitudes,
             );
             let normalization = 2.0 / band.window_sum.max(0.000_001);
-            for magnitude in magnitudes {
-                *magnitude *= normalization;
+            if band.compensation.is_empty() {
+                for magnitude in magnitudes {
+                    *magnitude *= normalization;
+                }
+            } else {
+                for (magnitude, gain) in magnitudes.iter_mut().zip(&band.compensation) {
+                    *magnitude *= normalization * gain;
+                }
             }
             offset += magnitude_count;
         }
@@ -147,6 +158,8 @@ struct Band {
     ring_filled: usize,
     window: Vec<f32>,
     window_sum: f32,
+    /// Per-bin inverse decimation filter gain; empty when not compensating.
+    compensation: Vec<f32>,
     fft: RealFft,
 }
 
@@ -164,6 +177,7 @@ impl Band {
             ring_filled: 0,
             window: vec![1.0; 2],
             window_sum: 2.0,
+            compensation: Vec::new(),
             fft: RealFft::new(2),
         }
     }
@@ -174,11 +188,24 @@ impl Band {
         window_kind: u32,
         kaiser_beta: f32,
         flanagan_alpha: f32,
+        compensate_decimation: bool,
     ) -> Self {
         let taps = design_decimation_filter(decimation);
         let delay = vec![0.0; taps.len() * 2];
         let window = make_window(fft_size, window_kind, kaiser_beta, flanagan_alpha);
         let window_sum = window.iter().sum();
+        let compensation = if compensate_decimation && decimation > 1 {
+            (0..=fft_size / 2)
+                .map(|bin| {
+                    let full_rate_cycles = bin as f32 / (fft_size * decimation) as f32;
+                    // Bins past the filter's passband are mostly aliasing:
+                    // never lift them by more than 6 dB.
+                    1.0 / filter_gain(&taps, full_rate_cycles).max(0.5)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         Self {
             fft_size,
             decimation,
@@ -191,6 +218,7 @@ impl Band {
             ring_filled: 0,
             window,
             window_sum,
+            compensation,
             fft: RealFft::new(fft_size),
         }
     }
@@ -350,6 +378,34 @@ impl RealFft {
     }
 }
 
+/// Magnitude response of a linear-phase FIR at `cycles` per input sample.
+fn filter_gain(taps: &[f32], cycles: f32) -> f32 {
+    let (real, imaginary) = taps
+        .iter()
+        .enumerate()
+        .fold((0.0, 0.0), |(re, im), (index, tap)| {
+            let angle = 2.0 * PI * cycles * index as f32;
+            (re + tap * angle.cos(), im - tap * angle.sin())
+        });
+    (real * real + imaginary * imaginary).sqrt()
+}
+
+/// Equivalent noise bandwidth of one band's bins, in Hz. White noise reads
+/// `sqrt(bandwidth)` times its amplitude density; a tone reads its amplitude.
+pub fn noise_bandwidth_hz(config: &MultirateConfig, band: usize, sample_rate: f32) -> f32 {
+    let size = config.fft_sizes[band].max(2);
+    let window = make_window(
+        size,
+        config.window_kind,
+        config.kaiser_beta,
+        config.flanagan_alpha,
+    );
+    let sum: f32 = window.iter().sum();
+    let squares: f32 = window.iter().map(|weight| weight * weight).sum();
+    let bins = size as f32 * squares / (sum * sum).max(f32::MIN_POSITIVE);
+    bins * sample_rate / (config.decimations[band].max(1) * size) as f32
+}
+
 fn design_decimation_filter(factor: usize) -> Vec<f32> {
     if factor == 1 {
         return Vec::new();
@@ -481,9 +537,9 @@ mod tests {
     fn filtering_does_not_depend_on_how_audio_is_split_into_blocks() {
         let input = test_signal(6000);
         for decimation in [1, 2, 4, 16, 64, 128] {
-            let mut whole = Band::new(256, decimation, 0, 8.0, 8.0);
+            let mut whole = Band::new(256, decimation, 0, 8.0, 8.0, false);
             whole.ingest(&input);
-            let mut split = Band::new(256, decimation, 0, 8.0, 8.0);
+            let mut split = Band::new(256, decimation, 0, 8.0, 8.0, false);
             let mut rest = input.as_slice();
             let mut block = 1;
             while !rest.is_empty() {
@@ -503,7 +559,7 @@ mod tests {
     fn decimated_samples_equal_the_filter_applied_directly() {
         let input = test_signal(2000);
         let decimation = 4;
-        let mut band = Band::new(64, decimation, 0, 8.0, 8.0);
+        let mut band = Band::new(64, decimation, 0, 8.0, 8.0, false);
         band.ingest(&input);
         let expected: Vec<f32> = (1..=input.len() / decimation)
             .map(|output| {
@@ -526,7 +582,7 @@ mod tests {
 
     #[test]
     fn a_partly_filled_band_pads_its_oldest_samples_with_silence() {
-        let mut band = Band::new(8, 1, 0, 8.0, 8.0);
+        let mut band = Band::new(8, 1, 0, 8.0, 8.0, false);
         band.window.fill(1.0);
         band.ingest(&[1.0, 2.0, 3.0]);
         let mut output = [9.0; 8];
@@ -547,6 +603,7 @@ mod tests {
                 window_kind: 0,
                 kaiser_beta: 8.0,
                 flanagan_alpha: 8.0,
+                compensate_decimation: false,
             };
             let mut fft = MultirateFft::default();
             fft.reset(config, &[0.0; 128]);
@@ -581,6 +638,7 @@ mod tests {
             window_kind: 0,
             kaiser_beta: 8.0,
             flanagan_alpha: 8.0,
+            compensate_decimation: false,
         };
         let mut fft = MultirateFft::default();
         fft.reset(config, &[0.0; 128]);

@@ -54,8 +54,8 @@ struct ResonatorAuxiliary {
 const PI: f32 = 3.141592653589793;
 const MAX_SAMPLE_COUNT: u32 = 16384u;
 
-fn local_db_floor(t: f32) -> f32 {
-    return mix(params.db_scale.x, params.db_scale.y, smoothstep(0.0, 1.0, t));
+fn local_db_range(t: f32) -> vec2<f32> {
+    return mix(params.db_scale.xz, params.db_scale.yw, smoothstep(0.0, 1.0, t));
 }
 
 fn focused_log_frequency_t(display_t: f32) -> f32 {
@@ -174,10 +174,29 @@ fn position_velocity_magnitude(
         position_velocity_coefficients(rotation, input_weight), sample));
 }
 
-fn level_from_amplitude(amplitude: f32, floor_db: f32) -> f32 {
-    let magnitude = amplitude;
-    let db = 20.0 * log2(max(magnitude * params.gain, 0.000001)) / log2(10.0);
-    return clamp((db - floor_db) / max(params.db_scale.z - floor_db, 0.001), 0.0, 1.0);
+// The CPU half-rate stage (resonator_resampler.rs), centre tap first. Its taps
+// are symmetric; a Rust test keeps the two copies equal.
+const HALF_RATE_TAPS = array<f32, 8>(0.4502977, 0.30026764, 0.040690497, -0.06076804, -0.020483937, 0.011405306, 0.005392317, -0.0016526317);
+
+// Steady-state gain of the half-rate stages in front of a resonator. Each
+// stage is up to 1 dB down at the top of its range; dividing this out keeps a
+// tone's level flat across stage boundaries and hybrid crossovers.
+fn decimation_gain(frequency: f32, rate_divisor: u32) -> f32 {
+    var taps = HALF_RATE_TAPS;
+    var gain = 1.0;
+    var stage_rate = params.sample_rate;
+    var remaining = rate_divisor;
+    while (remaining > 1u) {
+        let omega = 2.0 * PI * frequency / stage_rate;
+        var response = taps[0];
+        for (var tap = 1u; tap < 8u; tap++) {
+            response += 2.0 * taps[tap] * cos(f32(tap) * omega);
+        }
+        gain *= abs(response);
+        stage_rate *= 0.5;
+        remaining /= 2u;
+    }
+    return max(gain, 0.25);
 }
 
 @compute @workgroup_size(64)
@@ -190,11 +209,11 @@ fn resonate(@builtin(global_invocation_id) id: vec3<u32>) {
     let lower = params.frequency_range.x;
     let upper = min(params.frequency_range.y, params.sample_rate * 0.48);
     let frequency = lower * pow(upper / lower, frequency_t);
-    let floor_db = local_db_floor(frequency_t);
+    let db_range = local_db_range(frequency_t);
     let reset = params.capture.z != 0u;
-    // Hybrid mode follows the multirate stages directly: /8 and /4 remain
-    // resonators, while /2 and /1 are supplied by the FFT mapper.
-    if (params.hybrid.z > 0.5 && frequency > params.sample_rate * 0.091) { return; }
+    // Hybrid mode: resonators run up to the top of the crossfade; the FFT
+    // mapper supplies everything above and blends inside the crossfade.
+    if (params.hybrid.z > 0.5 && frequency > params.hybrid.y) { return; }
 
     var state = auxiliary.states[bin];
     if (reset) {
@@ -315,16 +334,21 @@ fn resonate(@builtin(global_invocation_id) id: vec3<u32>) {
         );
         amplitude = 2.0 * length(phasor);
     }
-    var measured = level_from_amplitude(amplitude, floor_db);
+    amplitude /= decimation_gain(frequency, rate_divisor);
+    let db = 20.0 * log2(max(amplitude * params.gain, 0.000001)) / log2(10.0);
+    let db_span = max(db_range.y - db_range.x, 0.001);
+    let level = clamp((db - db_range.x) / db_span, 0.0, 1.0);
+    var measured = level;
     var envelope_state = measured;
     if (!reset) {
         let elapsed_seconds = f32(params.resonator_stream.x) / params.sample_rate;
         let decay_db_per_second =
             params.resonator_decay.x / max(params.resonator_decay.y, 0.001);
-        let db_span = max(params.db_scale.z - floor_db, 0.001);
         let decay = decay_db_per_second * elapsed_seconds / db_span;
+        // Read the envelope from .z, not the displayed .x: inside a hybrid
+        // crossfade .x holds the blend with the FFT.
         if (params.resonator_decay.z < 0.5) {
-            measured = max(measured, previous.x - decay);
+            measured = max(measured, previous.z - decay);
             envelope_state = measured;
         } else {
             // Show a newly captured peak at full level. The decayed value is
@@ -334,7 +358,13 @@ fn resonate(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
 
-    let hybrid_fft_history = select(0.0, previous.w, params.hybrid.z > 0.5 && !reset);
-    spectrum[bin] = vec4(measured, previous.y, envelope_state, hybrid_fft_history);
+    // In hybrid mode .w carries the FFT envelope through the crossfade.
+    let hybrid_fft_envelope = select(0.0, previous.w, params.hybrid.z > 0.5 && !reset);
+    spectrum[bin] = vec4(measured, previous.y, envelope_state, hybrid_fft_envelope);
+    if (params.capture.x != 0u) {
+        // Keep uncropped levels except where the analyzer's own decay holds a bar up.
+        let display_db = select(db, db_range.x + measured * db_span, measured > level);
+        spectrum[params.bin_count + bin] = vec4(display_db, frequency_t, 1.0, 1.0);
+    }
     auxiliary.states[bin] = state;
 }

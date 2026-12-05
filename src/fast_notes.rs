@@ -31,6 +31,7 @@ impl FastNotes {
             window_kind: 0,
             kaiser_beta: 8.1,
             flanagan_alpha: 8.0,
+            compensate_decimation: false,
         };
         let force = reset || self.sample_rate != sample_rate || self.range != range;
         for channel in 0..2 {

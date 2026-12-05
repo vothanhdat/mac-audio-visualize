@@ -54,10 +54,10 @@ fn frequency_t_at_bin(bin: u32) -> f32 {
 }
 
 fn bin_power(bin: u32) -> f32 {
-    let floor_db = mix(params.db_scale.x, params.db_scale.y,
+    let db_range = mix(params.db_scale.xz, params.db_scale.yw,
         smoothstep(0.0, 1.0, frequency_t_at_bin(bin)));
     let levels = vec2(left[bin].x, right[bin].x);
-    let db = vec2(floor_db) + levels * (params.db_scale.z - floor_db);
+    let db = vec2(db_range.x) + levels * (db_range.y - db_range.x);
     // A cropped/empty bin has zero energy, regardless of its local dB floor.
     let power = select(vec2(0.0), pow(vec2(10.0), db * 0.1), levels > vec2(0.00001));
     return (power.x + power.y) * 0.5;

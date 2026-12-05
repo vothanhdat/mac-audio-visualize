@@ -29,8 +29,8 @@ struct Params {
 const PI: f32 = 3.141592653589793;
 const MAX_SAMPLE_COUNT: u32 = 16384u;
 
-fn local_db_floor(t: f32) -> f32 {
-    return mix(params.db_scale.x, params.db_scale.y, smoothstep(0.0, 1.0, t));
+fn local_db_range(t: f32) -> vec2<f32> {
+    return mix(params.db_scale.xz, params.db_scale.yw, smoothstep(0.0, 1.0, t));
 }
 
 fn focused_log_frequency_t(display_t: f32) -> f32 {
@@ -71,7 +71,7 @@ fn analyze_erb(@builtin(global_invocation_id) id: vec3<u32>) {
     let lower = params.frequency_range.x;
     let upper = min(params.frequency_range.y, params.sample_rate * 0.48);
     let frequency = lower * pow(upper / lower, frequency_t);
-    let floor_db = local_db_floor(frequency_t);
+    let db_range = local_db_range(frequency_t);
     let reset = params.capture.z != 0u;
 
     // Three vec4 values per bin: oscillator + stage 1, stages 2/3,
@@ -152,7 +152,7 @@ fn analyze_erb(@builtin(global_invocation_id) id: vec3<u32>) {
     let magnitude = 2.0 * length(output);
     let db = 20.0 * log2(max(magnitude * params.gain, 0.000001)) / log2(10.0);
     var level = clamp(
-        (db - floor_db) / max(params.db_scale.z - floor_db, 0.001),
+        (db - db_range.x) / max(db_range.y - db_range.x, 0.001),
         0.0,
         1.0,
     );
@@ -178,10 +178,14 @@ fn analyze_erb(@builtin(global_invocation_id) id: vec3<u32>) {
         frequency_adaptation,
     );
     let phase_sharpening = phase_sharpening_amount * phase_coherence;
-    level *= mix(1.0, tonal_weight, phase_sharpening);
+    let tone_scale = mix(1.0, tonal_weight, phase_sharpening);
+    level *= tone_scale;
 
     let previous = spectrum[bin];
     spectrum[bin] = vec4(level, previous.y, 0.0, 0.0);
+    if (params.capture.x != 0u) {
+        spectrum[params.bin_count + bin] = vec4(db, frequency_t, compression_exponent, tone_scale);
+    }
     auxiliary[base] = vec4(oscillator, stage_0);
     auxiliary[base + 1u] = vec4(stage_1, stage_2);
     auxiliary[base + 2u] = vec4(stage_3, estimated_frequency, phase_coherence);

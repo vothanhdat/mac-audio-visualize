@@ -651,6 +651,8 @@ mod tests {
                     bar_layout: layout,
                     frequency_focus_strength_percent: focus,
                     frequency_focus_origin_percent: origin,
+                    low_db_top: -12.0,
+                    high_db_top: -4.0,
                     ..Default::default()
                 };
                 let count = display_bin_count(&settings, size, 48000.0);
@@ -1009,11 +1011,13 @@ mod tests {
                             * (-((midi - note as f64) / 0.22).powi(2)).exp()
                     })
                     .sum();
+                let weight = t * t * (3.0 - 2.0 * t);
                 let floor = params.db_scale[0] as f64
-                    + (params.db_scale[1] - params.db_scale[0]) as f64 * t * t * (3.0 - 2.0 * t);
-                let level = ((10.0 * power.max(1e-20).log10() - floor)
-                    / (params.db_scale[2] as f64 - floor))
-                    .clamp(0.0, 1.0);
+                    + (params.db_scale[1] - params.db_scale[0]) as f64 * weight;
+                let top = params.db_scale[2] as f64
+                    + (params.db_scale[3] - params.db_scale[2]) as f64 * weight;
+                let level =
+                    ((10.0 * power.max(1e-20).log10() - floor) / (top - floor)).clamp(0.0, 1.0);
                 [level as f32, 0.0, 0.0, 0.0]
             })
             .collect()

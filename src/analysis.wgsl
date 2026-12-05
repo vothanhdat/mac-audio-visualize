@@ -21,6 +21,9 @@ struct Params {
     resonator_decay: vec4<f32>,
     resonator_stream: vec4<u32>,
     hybrid: vec4<f32>,
+    resonator_stream_extra: vec4<u32>,
+    hybrid_match_corrections: vec4<f32>,
+    spiral_contrast: vec4<f32>,
 }
 
 @group(0) @binding(1) var<storage, read_write> spectrum: array<vec4<f32>>;
@@ -30,8 +33,8 @@ struct Params {
 
 const MAX_BIN_COUNT: u32 = 2048u;
 const HIGHLIGHT_OFFSET: u32 = MAX_BIN_COUNT * 3u;
-fn local_db_floor(t: f32) -> f32 {
-    return mix(params.db_scale.x, params.db_scale.y, smoothstep(0.0, 1.0, t));
+fn local_db_range(t: f32) -> vec2<f32> {
+    return mix(params.db_scale.xz, params.db_scale.yw, smoothstep(0.0, 1.0, t));
 }
 
 // Inverse of the display-axis lens. Strength 0.5 makes the exponent exactly
@@ -65,15 +68,74 @@ fn frequency_at_bin(bin: u32) -> vec2<f32> {
     return vec2(lower * pow(upper / lower, frequency_t), frequency_t);
 }
 
+fn contrast_bin_at_or_above(t: f32) -> u32 {
+    let offset = params.bin_count;
+    var low = 0u;
+    var high = offset;
+    while (low < high) {
+        let middle = (low + high) / 2u;
+        if (spectrum[offset + middle].y < t) {
+            low = middle + 1u;
+        } else {
+            high = middle;
+        }
+    }
+    return low;
+}
+
+fn contrast_baseline(point: vec2<f32>) -> f32 {
+    let offset = params.bin_count;
+    let last = offset - 1u;
+    let upper_hz = min(params.frequency_range.y, params.sample_rate * 0.48);
+    let semitones = 12.0 * log2(upper_hz / params.frequency_range.x);
+    // Convert full width at half maximum to standard deviation in log-frequency units.
+    let sigma = params.spiral_contrast.x / (2.35482005 * semitones);
+    let low = max(point.y - 3.0 * sigma, 0.0);
+    let high = min(point.y + 3.0 * sigma, 1.0);
+    let first_bin = max(contrast_bin_at_or_above(low), 1u) - 1u;
+    let last_bin = min(contrast_bin_at_or_above(high), last);
+    var sample = spectrum[offset + first_bin].xy;
+    var left = 0.5 * (sample.y + spectrum[offset + max(first_bin, 1u) - 1u].y);
+    var total = vec2(0.0);
+    for (var bin = first_bin; bin <= last_bin; bin += 1u) {
+        let next_sample = spectrum[offset + min(bin + 1u, last)].xy;
+        let right = 0.5 * (sample.y + next_sample.y);
+        // Weight by each bin's log-frequency width so a focus lens does not
+        // make the more densely sampled part of the spectrum dominate.
+        let width = max(min(right, high) - max(left, low), 0.0);
+        let distance = (sample.y - point.y) / sigma;
+        let weight = width * exp(-0.5 * distance * distance);
+        total += vec2(sample.x, 1.0) * weight;
+        left = right;
+        sample = next_sample;
+    }
+    return select(point.x, total.x / max(total.y, 1e-10), total.y > 1e-10);
+}
+
 @compute @workgroup_size(64)
 fn compose_display(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= params.bin_count) { return; }
     let raw = spectrum[id.x];
-    let point = frequency_at_bin(id.x);
-    let frequency_t = point.y;
-    let db_span = max(params.db_scale.z - local_db_floor(frequency_t), 0.001);
+    let contrast_enabled = params.capture.x != 0u;
+    var contrast_input: vec4<f32>;
+    var frequency_t: f32;
+    if (contrast_enabled) {
+        // The analyzer supplies dB, log-frequency position, compression and tone scale.
+        contrast_input = spectrum[params.bin_count + id.x];
+        frequency_t = contrast_input.y;
+    } else {
+        frequency_t = frequency_at_bin(id.x).y;
+    }
+    let db_range = local_db_range(frequency_t);
+    let db_span = max(db_range.y - db_range.x, 0.001);
     let previous_display = display_spectrum[id.x];
     var measured = raw.x;
+    if (contrast_enabled) {
+        let baseline = contrast_baseline(contrast_input.xy);
+        let db = contrast_input.x + (params.spiral_contrast.y - 1.0) * (contrast_input.x - baseline);
+        let level = clamp((db - db_range.x) / db_span, 0.0, 1.0);
+        measured = pow(level, contrast_input.z) * contrast_input.w;
+    }
     var displayed = previous_display.x;
     var bar_velocity = raw.y;
     if (params.perception.y > 0.5) {

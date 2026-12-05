@@ -3,7 +3,7 @@
 // the same new audio block without repeating filtering work for every
 // frequency bar.
 
-const HALF_RATE_TAPS: [f32; 15] = [
+pub(crate) const HALF_RATE_TAPS: [f32; 15] = [
     -0.001_652_631_7,
     0.005_392_317,
     0.011_405_306,
@@ -22,18 +22,18 @@ const HALF_RATE_TAPS: [f32; 15] = [
 ];
 
 #[derive(Default)]
-struct HalfRateStage {
+pub(crate) struct HalfRateStage {
     history: [f32; HALF_RATE_TAPS.len()],
     write: usize,
     phase: bool,
 }
 
 impl HalfRateStage {
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         *self = Self::default();
     }
 
-    fn push(&mut self, sample: f32) -> Option<f32> {
+    pub(crate) fn push(&mut self, sample: f32) -> Option<f32> {
         self.history[self.write] = sample;
         self.write = (self.write + 1) % self.history.len();
         self.phase = !self.phase;

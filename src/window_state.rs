@@ -1,6 +1,6 @@
 //! Remembers where the visualizer and controls windows were, per profile, in
 //! a small file next to the settings. Kept apart from the visual settings so
-//! moving a window is not a settings change and **Reset** does not move it.
+//! moving a window is not a settings change.
 
 use std::{
     fs,
@@ -9,7 +9,29 @@ use std::{
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use winit::{monitor::MonitorHandle, window::Window};
+use winit::{
+    dpi::{LogicalPosition, LogicalSize},
+    monitor::MonitorHandle,
+    window::Window,
+};
+
+#[cfg(target_os = "macos")]
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn va_window_set_square(ns_view: *mut std::ffi::c_void, square: bool);
+}
+
+#[cfg(target_os = "macos")]
+pub fn set_square(window: &Window, square: bool) {
+    if let Ok(handle) = window.window_handle()
+        && let RawWindowHandle::AppKit(handle) = handle.as_raw()
+    {
+        // SAFETY: the view is borrowed from a live window on the event-loop thread.
+        unsafe { va_window_set_square(handle.ns_view.as_ptr(), square) };
+    }
+}
 
 /// A window's outer top-left corner and inner size, in logical points.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -33,14 +55,27 @@ impl Frame {
         })
     }
 
+    fn valid(&self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && (1.0..=100_000.0).contains(&self.width)
+            && (1.0..=100_000.0).contains(&self.height)
+    }
+
+    pub fn restore(&self, window: &Window, screens: &[Frame]) {
+        if self.valid() {
+            let _ = window.request_inner_size(LogicalSize::new(self.width, self.height));
+            if self.restorable(screens) {
+                window.set_outer_position(LogicalPosition::new(self.x, self.y));
+            }
+        }
+    }
+
     /// True when the saved frame is usable on the current displays: its
     /// numbers are sane and enough of it is on one screen to grab and move it.
     /// A frame on a disconnected display is ignored rather than opened off screen.
     pub fn restorable(&self, screens: &[Frame]) -> bool {
-        let finite = [self.x, self.y, self.width, self.height]
-            .iter()
-            .all(|value| value.is_finite());
-        if !finite || !(1.0..=100_000.0).contains(&self.width) || !(1.0..=100_000.0).contains(&self.height) {
+        if !self.valid() {
             return false;
         }
         let (need_width, need_height) = (self.width.min(40.0), self.height.min(20.0));
@@ -76,10 +111,20 @@ pub fn screens(monitors: impl IntoIterator<Item = MonitorHandle>) -> Vec<Frame> 
 #[serde(default)]
 pub struct WindowState {
     pub visualizer: Option<Frame>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spiral_visualizer: Option<Frame>,
     pub controls: Option<Frame>,
 }
 
 impl WindowState {
+    pub fn remember_visualizer(&mut self, spiral: bool, frame: Frame) {
+        if spiral {
+            self.spiral_visualizer = Some(frame);
+        } else {
+            self.visualizer = Some(frame);
+        }
+    }
+
     /// A missing or unreadable file means "use the default placement".
     pub fn load(path: &Path) -> Self {
         let source = match fs::read_to_string(path) {
@@ -181,6 +226,7 @@ mod tests {
         assert_eq!(WindowState::load(&path), WindowState::default());
         let state = WindowState {
             visualizer: Some(frame(120.5, 80.0, 900.0, 90.0)),
+            spiral_visualizer: Some(frame(240.0, 180.0, 600.0, 600.0)),
             controls: None,
         };
         state.save(&path).unwrap();
@@ -193,6 +239,7 @@ mod tests {
             WindowState::load(&path),
             WindowState {
                 visualizer: None,
+                spiral_visualizer: None,
                 controls: Some(frame(1.0, 2.0, 3.0, 4.0)),
             }
         );
@@ -205,5 +252,22 @@ mod tests {
         assert!(default.ends_with("Library/Application Support/VisualAudio/window.json"));
         let named = window_state_path(Some("hybrid")).unwrap();
         assert!(named.ends_with("Library/Application Support/VisualAudio/window-hybrid.json"));
+    }
+
+    #[test]
+    fn saving_the_spiral_window_keeps_the_previous_visualizer_frame() {
+        let saved = r#"{"visualizer":{"x":120.5,"y":80.0,"width":900.0,"height":90.0}}"#;
+        let mut state: WindowState = serde_json::from_str(saved).unwrap();
+        assert_eq!(state.spiral_visualizer, None);
+        state.remember_visualizer(true, frame(140.0, 110.0, 600.0, 600.0));
+        state.remember_visualizer(true, frame(160.0, 150.0, 500.0, 500.0));
+
+        let saved = serde_json::to_string(&state).unwrap();
+        let restored: WindowState = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.visualizer, Some(frame(120.5, 80.0, 900.0, 90.0)));
+        assert_eq!(
+            restored.spiral_visualizer,
+            Some(frame(160.0, 150.0, 500.0, 500.0))
+        );
     }
 }

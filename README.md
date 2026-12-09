@@ -15,7 +15,7 @@ The visualizer and controls windows reopen where you left them, at the same
 size. Their positions are saved half a second after a move or resize and when
 quitting, in `window.json` (`window-NAME.json` for `--profile NAME`) next to
 the settings. A position on a display that is no longer connected is ignored,
-so the window opens on screen. **Reset** does not move windows.
+so the window opens on screen.
 Visualizer controls are restored on startup from
 `~/Library/Application Support/VisualAudio/settings.json`; edits are saved
 automatically after a short debounce.
@@ -147,6 +147,14 @@ Use **Up** or **+** to increase visual gain, **Down** or **-** to decrease it,
 **H** to hide/show the detached controls window, right-click the visualizer to
 show and focus it, and **Esc** to quit.
 
+Enable **Analyzer → Auto Gain** to adapt the spectrum and note ribbon to the
+level of the captured audio. It cuts gain quickly on loud material and boosts
+quiet material gradually, by up to 12 dB in either direction. It holds the
+adjustment through short pauses and returns to the saved gain during longer
+silence. The **Gain** slider and shortcuts still set the base level, and the
+controls show the effective gain. Auto Gain is off by default and only affects
+the display.
+
 Controls apply immediately. Analyzer controls follow the selected method; inactive
 settings are hidden. New profiles default to hybrid resonator + FFT with adaptive
 level matching. DFT, temporal/frequency smoothing, manual hybrid FFT gains,
@@ -155,8 +163,11 @@ profiles migrate to the resonator bank; obsolete fields are ignored when loading
 and omitted on the next settings save. Other saved settings are retained.
 
 Choose **UI → Render mode → Spiral** to wrap the spectrum clockwise from the
-lowest frequency near the center to the highest near the edge. Enable **Bass
-outside** to start at the edge and wind inward toward treble. A4 (440 Hz)
+lowest frequency near the center to the highest near the edge. In windowed
+mode, the window becomes square in Spiral and returns to its previous size and
+position when you leave Spiral. Enable **Override bar top fade** to set a fade
+just for Spiral. Enable **Bass outside** to start at the edge and wind inward
+toward treble. A4 (440 Hz)
 sits at 12 o’clock in either direction. Set **Frequency per turn** to **2×**
 (the default), **4×**, or **8×** for one, two, or three octaves per revolution.
 Bars fill their frequency intervals and grow equally inward and outward from the curve. In

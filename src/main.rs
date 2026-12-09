@@ -42,6 +42,7 @@ struct App {
     next_frame: Instant,
     interaction_until: Option<Instant>,
     occluded: bool,
+    spiral_window: bool,
     window_state: WindowState,
     window_state_path: Option<PathBuf>,
     window_state_save_at: Option<Instant>,
@@ -58,7 +59,7 @@ impl App {
     /// Save both windows' frames once a move or resize has settled. When
     /// exiting (`now`), save the current frames even without a reported move:
     /// macOS reports a drag only when it ends. A frame that cannot be read
-    /// keeps its previous value, and unchanged frames are not rewritten.
+    /// keeps its previous value.
     fn save_window_state_if_due(&mut self, now: bool) {
         let due = self
             .window_state_save_at
@@ -66,15 +67,19 @@ impl App {
         if !now && !due {
             return;
         }
-        self.window_state_save_at = None;
+        let pending = self.window_state_save_at.take().is_some();
         let previous = self.window_state.clone();
-        if let Some(frame) = self.window.as_deref().and_then(Frame::of) {
-            self.window_state.visualizer = Some(frame);
+        if let Some(window) = self.window.as_deref()
+            && window.fullscreen().is_none()
+            && let Some(frame) = Frame::of(window)
+        {
+            self.window_state
+                .remember_visualizer(self.spiral_window, frame);
         }
         if let Some(frame) = self.controls_window.as_deref().and_then(Frame::of) {
             self.window_state.controls = Some(frame);
         }
-        if self.window_state == previous && !due {
+        if self.window_state == previous && !pending {
             return;
         }
         if let Some(path) = &self.window_state_path
@@ -82,6 +87,45 @@ impl App {
         {
             eprintln!("could not save window positions: {error:#}");
         }
+    }
+
+    fn sync_visualizer_shape(&mut self, event_loop: &ActiveEventLoop, starting: bool) {
+        let (Some(window), Some(gpu)) = (&self.window, &self.gpu) else {
+            return;
+        };
+        let spiral = gpu.is_spiral();
+        if self.spiral_window == spiral {
+            return;
+        }
+        if window.fullscreen().is_some() {
+            // Apply the layout when macOS restores the windowed frame.
+            return;
+        }
+        if (!starting || self.window_state.visualizer.is_none())
+            && let Some(frame) = Frame::of(window)
+        {
+            self.window_state
+                .remember_visualizer(self.spiral_window, frame);
+        }
+        self.spiral_window = spiral;
+        if spiral {
+            if starting && let Some(frame) = self.window_state.spiral_visualizer {
+                frame.restore(
+                    window,
+                    &window_state::screens(event_loop.available_monitors()),
+                );
+            }
+            window_state::set_square(window, true);
+        } else {
+            window_state::set_square(window, false);
+            if let Some(frame) = self.window_state.visualizer {
+                frame.restore(
+                    window,
+                    &window_state::screens(event_loop.available_monitors()),
+                );
+            }
+        }
+        self.schedule_window_state_save();
     }
 }
 
@@ -124,6 +168,7 @@ impl ApplicationHandler for App {
                 .with_fullsize_content_view(true)
                 .with_movable_by_window_background(true)
                 .with_has_shadow(false)
+                .with_visible(false)
                 .with_inner_size(LogicalSize::new(320.0, 180.0))
                 // Short enough for a thin spectrum strip; the plot clamps at small heights.
                 .with_min_inner_size(LogicalSize::new(320.0, 60.0)),
@@ -134,13 +179,6 @@ impl ApplicationHandler for App {
                 .create_window(attributes)
                 .expect("window creation failed"),
         );
-        let refresh_millihertz = window
-            .current_monitor()
-            .and_then(|monitor| monitor.refresh_rate_millihertz())
-            .unwrap_or(60_000)
-            .max(1);
-        self.frame_interval = Duration::from_secs_f64(1000.0 / refresh_millihertz as f64);
-        self.next_frame = Instant::now();
         let controls_window = Arc::new(
             event_loop
                 .create_window(restore(
@@ -167,10 +205,19 @@ impl ApplicationHandler for App {
             }
         };
         self.frame_link.attach(&window);
-        window.request_redraw();
-        self.window = Some(window);
+        self.window = Some(Arc::clone(&window));
         self.controls_window = Some(controls_window);
         self.gpu = Some(gpu);
+        self.sync_visualizer_shape(event_loop, true);
+        window.set_visible(true);
+        let refresh_millihertz = window
+            .current_monitor()
+            .and_then(|monitor| monitor.refresh_rate_millihertz())
+            .unwrap_or(60_000)
+            .max(1);
+        self.frame_interval = Duration::from_secs_f64(1000.0 / refresh_millihertz as f64);
+        self.next_frame = Instant::now();
+        window.request_redraw();
     }
 
     fn window_event(
@@ -322,6 +369,7 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.sync_visualizer_shape(event_loop, false);
         // The loop wakes at least every 250 ms in every state below, so a
         // pending save runs shortly after moves settle.
         self.save_window_state_if_due(false);
@@ -329,6 +377,15 @@ impl ApplicationHandler for App {
             return;
         };
         let now = Instant::now();
+        if self.controls_visible
+            && self
+                .gpu
+                .as_ref()
+                .is_some_and(GpuState::needs_controls_gain_refresh)
+            && let Some(controls_window) = &self.controls_window
+        {
+            controls_window.request_redraw();
+        }
         if self.occluded {
             self.frame_link.set_rate(0);
             if now >= self.next_frame {
@@ -447,6 +504,7 @@ fn main() -> Result<()> {
         next_frame: Instant::now(),
         interaction_until: None,
         occluded: false,
+        spiral_window: false,
     })?;
     Ok(())
 }

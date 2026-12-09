@@ -1,6 +1,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=native/system_audio.m");
     println!("cargo:rerun-if-changed=native/frame_link.m");
+    println!("cargo:rerun-if-changed=native/window_state.m");
     println!("cargo:rerun-if-changed=macos/Info.plist");
     println!("cargo:rerun-if-changed=macos/WaveAudio-Info.plist");
     println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
@@ -18,6 +19,7 @@ fn main() {
         )
         .file("native/system_audio.m")
         .file("native/frame_link.m")
+        .file("native/window_state.m")
         .flag("-fobjc-arc")
         .flag("-Wall")
         .flag("-Wextra")

@@ -23,6 +23,10 @@ use crate::{
 };
 use visual_audio::audio::{CAPTURE_STALL, CaptureStall, SampleRing};
 
+#[path = "auto_gain.rs"]
+mod auto_gain;
+use auto_gain::{AutoGain, MAX_CORRECTION_DB};
+
 #[path = "note_ribbon.rs"]
 mod note_ribbon;
 use note_ribbon::NoteRibbon;
@@ -50,6 +54,9 @@ const MAX_SPIRAL_CONTRAST: f32 = 4.0;
 const MIN_DB_FLOOR: f32 = -120.0;
 const MAX_DB_FLOOR: f32 = -20.0;
 const MIN_DB_SPAN: f32 = 1.0;
+const MIN_GAIN: f32 = 0.1;
+const MAX_GAIN: f32 = 20.0;
+const GAIN_READOUT_INTERVAL: Duration = Duration::from_millis(250);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -269,6 +276,7 @@ struct CompositeParams {
 #[serde(default)]
 struct VisualizerSettings {
     gain: f32,
+    auto_gain: bool,
     channel_mode: ChannelMode,
     stereo_treble_center: bool,
     visualization_delay_ms: f32,
@@ -380,6 +388,8 @@ struct VisualizerSettings {
     #[serde(rename = "top_db", skip_serializing)]
     legacy_top_db: Option<f32>,
     bar_top_fade_percent: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spiral_bar_top_fade_percent: Option<f32>,
     min_frequency_hz: f32,
     max_frequency_hz: f32,
     frequency_focus_strength_percent: f32,
@@ -925,6 +935,7 @@ struct UiLayer {
     state: egui_winit::State,
     renderer: EguiRenderer,
     settings_tab: SettingsTab,
+    last_gain_readout: Option<(f32, Instant)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -943,6 +954,7 @@ impl Default for VisualizerSettings {
     fn default() -> Self {
         Self {
             gain: 1.7,
+            auto_gain: false,
             channel_mode: ChannelMode::Mono,
             stereo_treble_center: false,
             visualization_delay_ms: 0.0,
@@ -1048,6 +1060,7 @@ impl Default for VisualizerSettings {
             high_db_top: 0.0,
             legacy_top_db: None,
             bar_top_fade_percent: 45.0,
+            spiral_bar_top_fade_percent: None,
             min_frequency_hz: 16.0,
             max_frequency_hz: 22500.0,
             frequency_focus_strength_percent: 59.0,
@@ -1084,6 +1097,16 @@ impl VisualizerSettings {
             self.low_db_top,
             self.high_db_top,
         ]
+    }
+
+    fn bar_top_fade(&self) -> f32 {
+        let percent = if self.render_mode == RenderMode::Spiral {
+            self.spiral_bar_top_fade_percent
+                .unwrap_or(self.bar_top_fade_percent)
+        } else {
+            self.bar_top_fade_percent
+        };
+        percent * 0.01
     }
 
     fn spiral_turns(&self, sample_rate: f32) -> f32 {
@@ -1144,7 +1167,7 @@ impl VisualizerSettings {
     fn sanitized(mut self) -> Self {
         let defaults = Self::default();
         self.fft_display_divisor = self.fft_display_divisor.clamp(1, 4);
-        self.gain = finite_clamp(self.gain, defaults.gain, 0.1, 20.0);
+        self.gain = finite_clamp(self.gain, defaults.gain, MIN_GAIN, MAX_GAIN);
         self.visualization_delay_ms = finite_clamp(
             self.visualization_delay_ms,
             defaults.visualization_delay_ms,
@@ -1247,6 +1270,9 @@ impl VisualizerSettings {
             0.0,
             99.0,
         );
+        self.spiral_bar_top_fade_percent = self
+            .spiral_bar_top_fade_percent
+            .map(|fade| finite_clamp(fade, self.bar_top_fade_percent, 0.0, 99.0));
         self.spiral_bar_height_percent = finite_clamp(
             self.spiral_bar_height_percent,
             defaults.spiral_bar_height_percent,
@@ -1633,6 +1659,7 @@ impl UiLayer {
             state,
             renderer,
             settings_tab: SettingsTab::Analyzer,
+            last_gain_readout: None,
         }
     }
 
@@ -1647,6 +1674,7 @@ impl UiLayer {
         settings: &mut VisualizerSettings,
         sample_rate: f32,
         output_latency_ms: Option<f32>,
+        auto_gain_correction_db: f32,
     ) -> UiFrame {
         let input = self.state.take_egui_input(window);
         let context = self.context.clone();
@@ -1656,9 +1684,17 @@ impl UiLayer {
                 settings,
                 sample_rate,
                 output_latency_ms,
+                auto_gain_correction_db,
                 &mut self.settings_tab,
             );
         });
+        self.last_gain_readout = (settings.auto_gain && self.settings_tab == SettingsTab::Analyzer)
+            .then(|| {
+                (
+                    gain_readout(settings.gain, auto_gain_correction_db),
+                    Instant::now(),
+                )
+            });
         self.state
             .handle_platform_output(window, output.platform_output);
         let pixels_per_point = output.pixels_per_point;
@@ -1680,6 +1716,14 @@ fn visual_delay_ms(settings: &VisualizerSettings, output_latency_ms: Option<f32>
         0.0
     };
     (automatic + settings.visualization_delay_ms).clamp(0.0, 1000.0)
+}
+
+fn adjusted_gain(manual_gain: f32, correction_db: f32) -> f32 {
+    (manual_gain * 10.0f32.powf(correction_db / 20.0)).clamp(MIN_GAIN, MAX_GAIN)
+}
+
+fn gain_readout(manual_gain: f32, correction_db: f32) -> f32 {
+    (adjusted_gain(manual_gain, correction_db) * 100.0).round() / 100.0
 }
 
 /// How long the newest captured audio has been silent, and how many frames
@@ -1749,7 +1793,13 @@ fn silence_threshold(settings: &VisualizerSettings) -> f32 {
     // lowest possible baseline and gives the largest possible contrast boost.
     let minimum_analyzer_db = -120.0;
     let quiet_db = minimum_analyzer_db + (floor_db - minimum_analyzer_db) / contrast;
-    10f32.powf((quiet_db - 30.0) / 20.0) / settings.gain.max(0.000_001)
+    // Keep checking while any permitted boost could still make audio visible.
+    let gain = if settings.auto_gain {
+        adjusted_gain(settings.gain, MAX_CORRECTION_DB)
+    } else {
+        settings.gain
+    };
+    10f32.powf((quiet_db - 30.0) / 20.0) / gain
 }
 
 /// Seconds after the newest audio falls silent until the display has settled.
@@ -1879,6 +1929,7 @@ fn draw_settings_panel(
     settings: &mut VisualizerSettings,
     sample_rate: f32,
     output_latency_ms: Option<f32>,
+    auto_gain_correction_db: f32,
     settings_tab: &mut SettingsTab,
 ) {
     egui::CentralPanel::default().show(context, |ui| {
@@ -1894,10 +1945,18 @@ fn draw_settings_panel(
                 match *settings_tab {
                     SettingsTab::Analyzer => {
                 ui.add(
-                    egui::Slider::new(&mut settings.gain, 0.1..=20.0)
+                    egui::Slider::new(&mut settings.gain, MIN_GAIN..=MAX_GAIN)
                         .logarithmic(true)
                         .text("Gain"),
                 );
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut settings.auto_gain, "Auto Gain")
+                        .on_hover_text("Adjusts visual gain as the audio level changes. The Gain slider sets the base level.");
+                    if settings.auto_gain {
+                        let gain = gain_readout(settings.gain, auto_gain_correction_db);
+                        ui.label(format!("Effective gain {gain:.2}×"));
+                    }
+                });
                 egui::ComboBox::from_label("Channels")
                     .selected_text(settings.channel_mode.label())
                     .show_ui(ui, |ui| {
@@ -3090,12 +3149,25 @@ fn draw_settings_panel(
                             .text("Bar spacing"),
                     );
                 }
-                ui.add(
-                    egui::Slider::new(&mut settings.bar_top_fade_percent, 0.0..=99.0)
+                let fade = if spiral_mode {
+                    let mut override_fade = settings.spiral_bar_top_fade_percent.is_some();
+                    if ui.checkbox(&mut override_fade, "Override bar top fade")
+                        .on_hover_text("Use a separate bar top fade in Spiral.")
+                        .changed()
+                    {
+                        settings.spiral_bar_top_fade_percent =
+                            override_fade.then_some(settings.bar_top_fade_percent);
+                    }
+                    settings.spiral_bar_top_fade_percent.as_mut()
+                } else {
+                    Some(&mut settings.bar_top_fade_percent)
+                };
+                if let Some(fade) = fade {
+                    ui.add(egui::Slider::new(fade, 0.0..=99.0)
                         .step_by(1.0)
                         .suffix("%")
-                        .text("Bar top fade"),
-                );
+                        .text("Bar top fade"));
+                }
                 if settings.bar_layout == BarLayout::MusicalNotes {
                     ui.small(
                         "Each chromatic semitone is one bar (A4 = 440 Hz); one octave has 12 bars.",
@@ -3270,6 +3342,7 @@ pub struct GpuState {
     // Idle mode: once the newest audio has been silent long enough for every
     // decay to finish, the settled frame stays on screen and redraws pause.
     silence: SilenceTracker,
+    auto_gain: AutoGain,
     settings_path: PathBuf,
     settings: VisualizerSettings,
     settings_dirty: bool,
@@ -3843,12 +3916,17 @@ impl GpuState {
             resonator_needs_reset: true,
             audio_gap: false,
             silence: SilenceTracker::new(Instant::now()),
+            auto_gain: AutoGain::default(),
             settings_path,
             settings,
             settings_dirty: false,
             settings_save_deadline: None,
             ui,
         })
+    }
+
+    pub fn is_spiral(&self) -> bool {
+        self.settings.render_mode == RenderMode::Spiral
     }
 
     pub fn resize_visualizer(&mut self, size: PhysicalSize<u32>) {
@@ -4143,7 +4221,8 @@ impl GpuState {
         if drained > 0 {
             self.audio_gap = true;
         }
-        self.observe_audio(drained);
+        let (delay_samples, _) = self.analysis_delay();
+        self.observe_audio(drained, delay_samples);
     }
 
     /// The chosen frame rate, or `None` to follow the display refresh.
@@ -4167,7 +4246,43 @@ impl GpuState {
         self.silence.restart(Instant::now());
     }
 
-    fn observe_audio(&mut self, drained: usize) {
+    fn analysis_delay(&self) -> (usize, usize) {
+        let delay = (visual_delay_ms(&self.settings, self.output_latency_ms) * self.sample_rate
+            / 1000.0)
+            .round() as usize;
+        let resonator_alignment = if matches!(
+            self.settings.analysis_method,
+            AnalysisMethod::ResonatorBank | AnalysisMethod::HybridResonatorFft
+        ) && self.settings.resonator_multirate
+            && self.settings.resonator_timestamp_alignment
+        {
+            if self.settings.resonator_five_stage {
+                105
+            } else {
+                49
+            }
+        } else {
+            0
+        };
+        let max_delay = self
+            .left_history
+            .len()
+            .saturating_sub(SAMPLE_COUNT + resonator_alignment);
+        (delay.min(max_delay), resonator_alignment)
+    }
+
+    fn observe_audio(&mut self, drained: usize, delay_samples: usize) {
+        if self.settings.auto_gain {
+            let end = self.left_history.len() - delay_samples;
+            let start = end.saturating_sub(drained);
+            self.auto_gain.observe(
+                self.settings.channel_mode,
+                delay_samples,
+                self.sample_rate,
+                &self.left_history[start..end],
+                &self.right_history[start..end],
+            );
+        }
         let peak = (drained > 0).then(|| {
             let start = self.left_history.len() - drained.min(self.left_history.len());
             self.left_history[start..]
@@ -4197,6 +4312,7 @@ impl GpuState {
         self.left_history = vec![0.0; count];
         self.right_history = vec![0.0; count];
         self.capture_stall = CaptureStall::new(Instant::now());
+        self.auto_gain = AutoGain::default();
         // The frequency layout depends on the rate (its Nyquist cap), so an
         // idle display draws again until it settles at the new rate.
         self.note_activity();
@@ -4219,7 +4335,7 @@ impl GpuState {
     }
 
     pub fn adjust_gain(&mut self, multiplier: f32) {
-        self.settings.gain = (self.settings.gain * multiplier).clamp(0.1, 20.0);
+        self.settings.gain = (self.settings.gain * multiplier).clamp(MIN_GAIN, MAX_GAIN);
         self.mark_settings_dirty();
         eprintln!("visual gain: {:.2}x", self.settings.gain);
     }
@@ -4280,8 +4396,14 @@ impl GpuState {
         let frame_delta = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
         let drained_sample_count = self.drain_audio(ring);
-        self.observe_audio(drained_sample_count);
+        let (delay_samples, resonator_alignment_delay) = self.analysis_delay();
+        self.observe_audio(drained_sample_count, delay_samples);
         self.silence.count_frame();
+        let effective_gain = if self.settings.auto_gain {
+            adjusted_gain(self.settings.gain, self.auto_gain.correction_db())
+        } else {
+            self.settings.gain
+        };
         let active_channel_count = self.settings.channel_mode.channel_count();
         let channel_mode = self.settings.channel_mode;
         if channel_mode == ChannelMode::Mono {
@@ -4294,28 +4416,7 @@ impl GpuState {
                 *output = (*left + *right) * 0.5;
             }
         }
-        let requested_delay =
-            (visual_delay_ms(&self.settings, self.output_latency_ms) * self.sample_rate / 1000.0)
-                .round() as usize;
-        let history_sample_count = self.left_history.len();
-        let resonator_alignment_delay = if matches!(
-            self.settings.analysis_method,
-            AnalysisMethod::ResonatorBank | AnalysisMethod::HybridResonatorFft
-        ) && self.settings.resonator_multirate
-            && self.settings.resonator_timestamp_alignment
-        {
-            if self.settings.resonator_five_stage {
-                105
-            } else {
-                49
-            }
-        } else {
-            0
-        };
-        let maximum_delay =
-            history_sample_count.saturating_sub(SAMPLE_COUNT + resonator_alignment_delay);
-        let delay_samples = requested_delay.min(maximum_delay);
-        let end = history_sample_count - delay_samples;
+        let end = self.left_history.len() - delay_samples;
         for (channel_index, analyzer) in self.analyzers[..active_channel_count]
             .iter_mut()
             .enumerate()
@@ -4361,7 +4462,7 @@ impl GpuState {
                 ],
                 drained_sample_count,
                 self.sample_rate,
-                self.settings.gain,
+                effective_gain,
                 [
                     self.settings.min_frequency_hz,
                     self.settings.max_frequency_hz,
@@ -4672,7 +4773,7 @@ impl GpuState {
         }
         for channel_index in 0..active_channel_count {
             let analyzer = &self.analyzers[channel_index];
-            let params = analysis_params(
+            let mut params = analysis_params(
                 &self.settings,
                 [
                     self.sample_rate,
@@ -4685,6 +4786,7 @@ impl GpuState {
                 corrections[channel_index],
                 self.size,
             );
+            params.gain = effective_gain;
             self.queue
                 .write_buffer(&analyzer.params_buffer, 0, bytemuck::bytes_of(&params));
             self.queue.write_buffer(
@@ -4734,7 +4836,7 @@ impl GpuState {
                     palette: shader_palette(&self.settings),
                     spiral_bar_height_scale: self.settings.spiral_bar_height_percent * 0.01,
                     spiral_diameters,
-                    bar_top_fade: self.settings.bar_top_fade_percent * 0.01,
+                    bar_top_fade: self.settings.bar_top_fade(),
                     _padding: [0.0; 3],
                 }),
             );
@@ -5136,6 +5238,15 @@ impl GpuState {
         Ok(())
     }
 
+    pub fn needs_controls_gain_refresh(&self) -> bool {
+        self.ui
+            .last_gain_readout
+            .is_some_and(|(last_gain, last_frame)| {
+                last_frame.elapsed() >= GAIN_READOUT_INTERVAL
+                    && last_gain != gain_readout(self.settings.gain, self.auto_gain.correction_db())
+            })
+    }
+
     pub fn render_controls(&mut self, window: &Window) -> Result<(), wgpu::SurfaceError> {
         let settings_before = self.settings.clone();
         let ui_frame = self.ui.begin_frame(
@@ -5144,7 +5255,13 @@ impl GpuState {
             &mut self.settings,
             self.sample_rate,
             self.output_latency_ms,
+            self.auto_gain.correction_db(),
         );
+        if self.settings.auto_gain != settings_before.auto_gain
+            || self.settings.channel_mode != settings_before.channel_mode
+        {
+            self.auto_gain = AutoGain::default();
+        }
         if self.settings != settings_before {
             self.mark_settings_dirty();
         }
@@ -5966,7 +6083,7 @@ fn create_analyzer_channel(
             palette: shader_palette(settings),
             spiral_bar_height_scale: settings.spiral_bar_height_percent * 0.01,
             spiral_diameters: settings.spiral_render_diameters(initial_params.sample_rate),
-            bar_top_fade: settings.bar_top_fade_percent * 0.01,
+            bar_top_fade: settings.bar_top_fade(),
             _padding: [0.0; 3],
         }),
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -7333,6 +7450,31 @@ mod tests {
         assert_eq!(sanitized.spiral_diameter_percent, Some([39.0, 40.0, 41.0]));
     }
 
+    #[test]
+    fn spiral_bar_top_fade_inherits_the_shared_setting_until_overridden() {
+        let saved = r#"{"render_mode":"Spiral","bar_top_fade_percent":25.0}"#;
+        let mut settings = serde_json::from_str::<VisualizerSettings>(saved)
+            .unwrap()
+            .sanitized();
+        assert_eq!(settings.spiral_bar_top_fade_percent, None);
+        assert_eq!(settings.bar_top_fade(), 0.25);
+
+        settings.spiral_bar_top_fade_percent = Some(0.0);
+        let saved = serde_json::to_string(&settings).unwrap();
+        let mut settings = serde_json::from_str::<VisualizerSettings>(&saved)
+            .unwrap()
+            .sanitized();
+        assert_eq!(settings.bar_top_fade(), 0.0);
+        for mode in [RenderMode::Flat, RenderMode::Surface3d] {
+            settings.render_mode = mode;
+            assert_eq!(settings.bar_top_fade(), 0.25);
+        }
+
+        settings.render_mode = RenderMode::Spiral;
+        settings.spiral_bar_top_fade_percent = Some(120.0);
+        assert_eq!(settings.sanitized().spiral_bar_top_fade_percent, Some(99.0));
+    }
+
     fn assert_color_near(actual: [f32; 3], expected: [f32; 3], tolerance: f32, at: f32) {
         for (a, e) in actual.iter().zip(expected) {
             assert!(
@@ -7740,6 +7882,19 @@ fn probe_palette(@builtin(global_invocation_id) id: vec3<u32>) {
         settings.low_db_floor = -120.0;
         let deepest_db = 20.0 * (silence_threshold(&settings) * 20.0).log10();
         assert!((deepest_db - -150.0).abs() < 0.001, "{deepest_db}");
+    }
+
+    #[test]
+    fn auto_gain_persists_its_toggle_and_leaves_existing_profiles_in_manual_mode() {
+        let mut settings: VisualizerSettings = serde_json::from_str(r#"{"gain":2.0}"#).unwrap();
+        assert!(!settings.auto_gain);
+        let manual_threshold = silence_threshold(&settings);
+        settings.auto_gain = true;
+        let saved = serde_json::to_string(&settings).unwrap();
+        let loaded: VisualizerSettings = serde_json::from_str(&saved).unwrap();
+        assert!(loaded.auto_gain);
+        assert_eq!(loaded.gain, 2.0);
+        assert!(silence_threshold(&loaded) < manual_threshold);
     }
 
     #[test]

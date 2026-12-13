@@ -326,6 +326,14 @@ fn check_streaming(device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::Bi
         push_constant_ranges: &[],
     });
     let pipeline = build_resonator_pipeline(device, &pipeline_layout);
+    let display_shader = device.create_shader_module(wgpu::include_wgsl!("analysis.wgsl"));
+    let display_pipeline = compute_pipeline(
+        device,
+        &pipeline_layout,
+        &display_shader,
+        "compose test display",
+        "compose_display",
+    );
     let input = storage_buffer(device, "streaming tone", SAMPLE_COUNT as u64);
     let output = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
@@ -337,6 +345,12 @@ fn check_streaming(device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::Bi
         label: None,
         size: 32,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let display = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: output.size(),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
     let sixteenth = storage_buffer(device, "sixteenth-rate tone", SAMPLE_COUNT as u64);
@@ -358,9 +372,36 @@ fn check_streaming(device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::Bi
         "streaming",
         &input,
         [
-            &output, &uniform, &dummy, &dummy, &dummy, &sixteenth, &dummy, &state,
+            &output, &uniform, &dummy, &dummy, &dummy, &sixteenth, &display, &state,
         ],
     );
+    let dispatch = |compose_display| {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bindings, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+            if compose_display {
+                pass.set_pipeline(&display_pipeline);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+        }
+        let result = if compose_display { &display } else { &output };
+        encoder.copy_buffer_to_buffer(result, 0, &readback, 0, 32);
+        queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| tx.send(result).unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        rx.recv().unwrap().unwrap();
+        let mapped = readback.slice(..).get_mapped_range();
+        let bins: [[f32; 4]; 2] = *bytemuck::from_bytes(&mapped);
+        drop(mapped);
+        readback.unmap();
+        bins
+    };
     for (frequency, rate, q, multirate, phase_offset) in [
         (16.0, 384000.0, 32.0, false, 0.7),
         (50.0, 48000.0, 10.0, false, 0.7),
@@ -441,23 +482,7 @@ fn check_streaming(device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::Bi
                 );
             }
             queue.write_buffer(&uniform, 0, bytemuck::bytes_of(&params));
-            let mut encoder = device.create_command_encoder(&Default::default());
-            {
-                let mut pass = encoder.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&pipeline);
-                pass.set_bind_group(0, &bindings, &[]);
-                pass.dispatch_workgroups(1, 1, 1);
-            }
-            encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, 32);
-            queue.submit([encoder.finish()]);
-            let (tx, rx) = std::sync::mpsc::channel();
-            readback
-                .slice(..)
-                .map_async(wgpu::MapMode::Read, move |result| tx.send(result).unwrap());
-            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-            rx.recv().unwrap().unwrap();
-            let mapped = readback.slice(..).get_mapped_range();
-            let bins: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
+            let bins = dispatch(false);
             let expected = 0.5
                 * -(-std::f64::consts::PI * frequency as f64 / (q as f64 * effective_rate as f64)
                     * elapsed as f64)
@@ -478,9 +503,231 @@ fn check_streaming(device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::Bi
                     "stream {frequency} Hz at {rate} Hz, {elapsed} samples: {amplitude} vs {expected}"
                 );
             }
-            drop(mapped);
-            readback.unmap();
         }
+    }
+    // Run the coherent and signed modes through the production update path,
+    // including an empty draw and a reset.
+    const TONE_FRAMES: usize = 7 * SAMPLE_COUNT + 1232;
+    let measure = |rate: f32, center: f32, tone: f32, phase: f64, divisor, measurement| {
+        let signed = measurement == ResonatorMeasurement::SignedHalfCycleDifference;
+        let settings = VisualizerSettings {
+            analysis_method: AnalysisMethod::ResonatorBank,
+            resonator_multirate: divisor > 1,
+            resonator_five_stage: true,
+            resonator_q_50_hz: 1.0,
+            resonator_q_10_khz: 4.0,
+            min_frequency_hz: center,
+            max_frequency_hz: center,
+            low_db_floor: -120.0,
+            high_db_floor: -120.0,
+            gain: 1.0,
+            resonator_measurement: measurement,
+            ..VisualizerSettings::default()
+        };
+        let mut elapsed = 0;
+        let mut last_db = 0.0;
+        let half_cycle_frames = if signed {
+            (rate / (2.0 * center)).round() as usize
+        } else {
+            0
+        };
+        let updates = [
+            SAMPLE_COUNT,
+            SAMPLE_COUNT,
+            1232,
+            SAMPLE_COUNT,
+            SAMPLE_COUNT,
+            SAMPLE_COUNT,
+            SAMPLE_COUNT,
+            SAMPLE_COUNT,
+            half_cycle_frames,
+            0,
+            0,
+        ];
+        for (step, frames) in updates.into_iter().enumerate() {
+            let reset = step == 0 || step == updates.len() - 1;
+            let count = frames / divisor;
+            let mut samples = vec![0.0_f32; SAMPLE_COUNT];
+            for i in 0..count {
+                let angle =
+                    std::f64::consts::TAU * f64::from(tone) * ((elapsed + i) * divisor) as f64
+                        / f64::from(rate)
+                        + phase;
+                samples[SAMPLE_COUNT - count + i] = (0.5 * angle.cos()) as f32;
+            }
+            elapsed += count;
+            if divisor == 1 {
+                upload_audio_samples(queue, &input, &samples, count);
+            } else if count > 0 {
+                queue.write_buffer(
+                    &sixteenth,
+                    0,
+                    bytemuck::cast_slice(&samples[SAMPLE_COUNT - count..]),
+                );
+            }
+            let mut params = analysis_params(
+                &settings,
+                [rate, 0.0, 1.0 / 60.0],
+                2,
+                reset,
+                (
+                    [
+                        frames as u32,
+                        0,
+                        0,
+                        0,
+                        if divisor > 1 { count as u32 } else { 0 },
+                    ],
+                    reset,
+                ),
+                [0.0; 4],
+                PhysicalSize::new(320, 180),
+            );
+            // Keep normal decay and gravity for the signed test so a dip also
+            // checks that the production display bypasses both.
+            if !signed {
+                params.resonator_decay = [1e9, 1.0, 0.0, 0.0];
+            }
+            queue.write_buffer(&uniform, 0, bytemuck::bytes_of(&params));
+            let bins = dispatch(signed);
+            let db = 120.0 * bins[0][0] - 120.0;
+            assert!(db.is_finite());
+            assert_eq!(bins[0][0], bins[1][0]);
+            if reset && count == 0 {
+                assert_eq!(db, -120.0);
+            } else if frames == 0 {
+                assert!(
+                    (db - last_db).abs() < 0.001,
+                    "empty update: {db} vs {last_db}"
+                );
+            } else {
+                if signed && frames == half_cycle_frames {
+                    let peak_db = 20.0 * 0.5_f32.log10();
+                    let trough_db = if center < 30.0 { -120.0 } else { peak_db };
+                    assert!(
+                        (last_db - peak_db).abs() < 0.06 && (db - trough_db).abs() < 0.06,
+                        "signed {center} Hz at 60 fps: expected {peak_db} and {trough_db} dB a half-cycle apart, got {last_db} and {db} dB"
+                    );
+                }
+                last_db = db;
+            }
+        }
+        last_db
+    };
+    for frequency in [20.0, 80.0] {
+        for divisor in [1, 16] {
+            let peak_at_sample = TONE_FRAMES - divisor;
+            let phase = (-std::f64::consts::TAU * f64::from(frequency) * peak_at_sample as f64
+                / 48_000.0)
+                .rem_euclid(std::f64::consts::TAU);
+            measure(
+                48_000.0,
+                frequency,
+                frequency,
+                phase,
+                divisor,
+                ResonatorMeasurement::SignedHalfCycleDifference,
+            );
+        }
+    }
+    for (rate, frequency, divisor) in [
+        (384_000.0, 16.0, 1),
+        (48_000.0, 50.0, 16),
+        (48_000.0, 200.0, 1),
+        (48_000.0, 22_500.0, 1),
+    ] {
+        let last_sample = TONE_FRAMES / divisor - 1;
+        let zero_crossing_phase = (std::f64::consts::FRAC_PI_2
+            - std::f64::consts::TAU * f64::from(frequency) * (last_sample * divisor) as f64
+                / f64::from(rate))
+        .rem_euclid(std::f64::consts::TAU);
+        for measurement in [
+            ResonatorMeasurement::ThreePointCoherent,
+            ResonatorMeasurement::FivePointCoherent,
+            ResonatorMeasurement::NinePointCoherent,
+            ResonatorMeasurement::ThirteenPointCoherent,
+            ResonatorMeasurement::SeventeenPointCoherent,
+            ResonatorMeasurement::AdaptiveFourCycleCoherent,
+            ResonatorMeasurement::AdaptiveFiveCycleCoherent,
+            ResonatorMeasurement::HalfCycleDifference,
+        ] {
+            for phase in [0.1, 1.5, zero_crossing_phase] {
+                let db = measure(rate, frequency, frequency, phase, divisor, measurement);
+                assert!(
+                    (db - 20.0 * 0.5_f32.log10()).abs() < 0.06,
+                    "on-bin {frequency} Hz, {measurement:?}, phase {phase}: {db} dB"
+                );
+            }
+        }
+    }
+    for phase in [0.1, 1.5] {
+        let upper_octave =
+            |center, measurement| measure(48_000.0, center, 2.0 * center, phase, 1, measurement);
+        let raw = upper_octave(1000.0, ResonatorMeasurement::ImageRejected);
+        let coherent = upper_octave(1000.0, ResonatorMeasurement::ThreePointCoherent);
+        let five_point = upper_octave(1000.0, ResonatorMeasurement::FivePointCoherent);
+        let nine_point = upper_octave(1000.0, ResonatorMeasurement::NinePointCoherent);
+        let difference = upper_octave(1000.0, ResonatorMeasurement::HalfCycleDifference);
+        assert!(
+            (raw - coherent - 20.0 * 2.0_f32.log10()).abs() < 0.12,
+            "octave leakage: {raw} vs {coherent} dB"
+        );
+        assert!(
+            (raw - five_point - 20.0 * 4.0_f32.log10()).abs() < 0.12,
+            "five-point octave leakage: {raw} vs {five_point} dB"
+        );
+        let expected_extra_rejection = 20.0 * 4.0_f32.log10();
+        assert!(
+            (five_point - nine_point - expected_extra_rejection).abs() < 0.12,
+            "nine-point extra octave rejection: {five_point} vs {nine_point} dB"
+        );
+        for (cycles, measurement) in [
+            (3.0, ResonatorMeasurement::ThirteenPointCoherent),
+            (4.0, ResonatorMeasurement::SeventeenPointCoherent),
+            (4.0, ResonatorMeasurement::AdaptiveFourCycleCoherent),
+            (5.0, ResonatorMeasurement::AdaptiveFiveCycleCoherent),
+        ] {
+            let level = upper_octave(1000.0, measurement);
+            assert!(
+                (raw - level - cycles * expected_extra_rejection).abs() < 0.15,
+                "{measurement:?} octave rejection: {raw} vs {level} dB"
+            );
+        }
+        assert!(
+            raw - difference > 60.0,
+            "half-cycle difference at integer lag: {raw} vs {difference} dB"
+        );
+
+        let fractional_raw = upper_octave(1050.0, ResonatorMeasurement::ImageRejected);
+        let fractional_difference = upper_octave(1050.0, ResonatorMeasurement::HalfCycleDifference);
+        assert!(
+            fractional_raw - fractional_difference > 23.0,
+            "half-cycle difference at fractional lag: {fractional_raw} vs {fractional_difference} dB"
+        );
+        let fractional_five = upper_octave(1050.0, ResonatorMeasurement::FivePointCoherent);
+        let fractional_nine = upper_octave(1050.0, ResonatorMeasurement::NinePointCoherent);
+        assert!(
+            (fractional_five - fractional_nine - expected_extra_rejection).abs() < 0.6,
+            "nine-point extra octave rejection at fractional lag: {fractional_five} vs {fractional_nine} dB"
+        );
+
+        let bass = upper_octave(50.0, ResonatorMeasurement::FivePointCoherent);
+        for measurement in [
+            ResonatorMeasurement::AdaptiveFourCycleCoherent,
+            ResonatorMeasurement::AdaptiveFiveCycleCoherent,
+        ] {
+            let adaptive_bass = upper_octave(50.0, measurement);
+            assert!((adaptive_bass - bass).abs() < 0.001);
+        }
+        // At 200 Hz the 1–4 mode blends the one- and two-cycle magnitudes.
+        let short = upper_octave(200.0, ResonatorMeasurement::FivePointCoherent);
+        let long = upper_octave(200.0, ResonatorMeasurement::NinePointCoherent);
+        let blend = 3.0 * 2.0_f32.log10();
+        let expected = 20.0
+            * ((1.0 - blend) * 10.0_f32.powf(short / 20.0) + blend * 10.0_f32.powf(long / 20.0))
+                .log10();
+        let adaptive = upper_octave(200.0, ResonatorMeasurement::AdaptiveFourCycleCoherent);
+        assert!((adaptive - expected).abs() < 0.02, "{adaptive} vs {expected} dB");
     }
     // Preserve the responsive frame-end measurement in both envelope modes.
     // Capturing the block maximum made short bursts look too slow in use.
@@ -616,24 +863,8 @@ fn check_streaming(device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::Bi
                 count,
             );
             queue.write_buffer(&uniform, 0, bytemuck::bytes_of(&params));
-            let mut encoder = device.create_command_encoder(&Default::default());
-            {
-                let mut pass = encoder.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&pipeline);
-                pass.set_bind_group(0, &bindings, &[]);
-                pass.dispatch_workgroups(1, 1, 1);
-            }
-            encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, 32);
-            queue.submit([encoder.finish()]);
-            let (tx, rx) = std::sync::mpsc::channel();
-            readback
-                .slice(..)
-                .map_async(wgpu::MapMode::Read, move |result| tx.send(result).unwrap());
-            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-            rx.recv().unwrap().unwrap();
-            let mapped = readback.slice(..).get_mapped_range();
+            let bins = dispatch(false);
             if !reset {
-                let bins: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
                 let initial = match measurement {
                     ResonatorMeasurement::PositionVelocity => energy_endpoint,
                     ResonatorMeasurement::PositionVelocityPi2 => paired_endpoint,
@@ -650,8 +881,6 @@ fn check_streaming(device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::Bi
                     );
                 }
             }
-            drop(mapped);
-            readback.unmap();
         }
     }
     eprintln!(

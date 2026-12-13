@@ -48,9 +48,9 @@ const MIN_SPIRAL_SEGMENTS_PER_TURN: u32 = 96;
 const MIN_SPIRAL_BAR_HEIGHT_PERCENT: f32 = 25.0;
 const MAX_SPIRAL_BAR_HEIGHT_PERCENT: f32 = 1000.0;
 const SPIRAL_DIAMETER_GAP_PERCENT: f32 = 1.0;
-const MIN_SPIRAL_SMOOTHING_SEMITONES: f32 = 3.0;
-const MAX_SPIRAL_SMOOTHING_SEMITONES: f32 = 24.0;
-const MAX_SPIRAL_CONTRAST: f32 = 4.0;
+const MIN_SMOOTHING_SEMITONES: f32 = 3.0;
+const MAX_SMOOTHING_SEMITONES: f32 = 24.0;
+const MAX_SPECTRAL_CONTRAST: f32 = 4.0;
 const MIN_DB_FLOOR: f32 = -120.0;
 const MAX_DB_FLOOR: f32 = -20.0;
 const MIN_DB_SPAN: f32 = 1.0;
@@ -86,7 +86,7 @@ struct AnalysisParams {
     hybrid: [f32; 4],
     resonator_stream_extra: [u32; 4],
     hybrid_match_corrections: [f32; 4],
-    spiral_contrast: [f32; 4],
+    spectral_contrast: [f32; 4],
 }
 
 #[repr(C)]
@@ -334,6 +334,8 @@ struct VisualizerSettings {
     hybrid_match_adapt_seconds: f32,
     hybrid_match_max_correction_db: f32,
     render_mode: RenderMode,
+    flat_smoothing_semitones: f32,
+    flat_spectral_contrast: f32,
     spiral_ratio: SpiralRatio,
     spiral_bass_outside: bool,
     spiral_bar_height_percent: f32,
@@ -839,6 +841,15 @@ enum ResonatorMeasurement {
     PositionVelocity,
     PositionVelocityPi2,
     PositionPi2,
+    ThreePointCoherent,
+    FivePointCoherent,
+    NinePointCoherent,
+    ThirteenPointCoherent,
+    SeventeenPointCoherent,
+    AdaptiveFourCycleCoherent,
+    AdaptiveFiveCycleCoherent,
+    HalfCycleDifference,
+    SignedHalfCycleDifference,
 }
 
 impl ResonatorMeasurement {
@@ -849,6 +860,15 @@ impl ResonatorMeasurement {
             Self::PositionVelocity => "Position + velocity",
             Self::PositionVelocityPi2 => "Position + velocity, π/2 pair",
             Self::PositionPi2 => "Position only, π/2 pair",
+            Self::ThreePointCoherent => "Coherent three-point (0, π/2, π)",
+            Self::FivePointCoherent => "Coherent five-point (full cycle)",
+            Self::NinePointCoherent => "Coherent nine-point (two cycles)",
+            Self::ThirteenPointCoherent => "Coherent thirteen-point (three cycles)",
+            Self::SeventeenPointCoherent => "Coherent seventeen-point (four cycles)",
+            Self::AdaptiveFourCycleCoherent => "Coherent adaptive (1–4 cycles)",
+            Self::AdaptiveFiveCycleCoherent => "Coherent adaptive (1–5 cycles)",
+            Self::HalfCycleDifference => "Half-cycle difference (0, π)",
+            Self::SignedHalfCycleDifference => "Signed half-cycle difference (0, π)",
         }
     }
 
@@ -859,6 +879,29 @@ impl ResonatorMeasurement {
             Self::PositionVelocity => 2.0,
             Self::PositionVelocityPi2 => 3.0,
             Self::PositionPi2 => 4.0,
+            Self::ThreePointCoherent => 5.0,
+            Self::HalfCycleDifference => 6.0,
+            Self::SignedHalfCycleDifference => 7.0,
+            Self::FivePointCoherent => 8.0,
+            Self::NinePointCoherent => 9.0,
+            Self::ThirteenPointCoherent => 10.0,
+            Self::SeventeenPointCoherent => 11.0,
+            Self::AdaptiveFourCycleCoherent => 12.0,
+            Self::AdaptiveFiveCycleCoherent => 13.0,
+        }
+    }
+
+    fn max_coherent_quarters(self) -> u32 {
+        match self {
+            Self::ThreePointCoherent
+            | Self::HalfCycleDifference
+            | Self::SignedHalfCycleDifference => 2,
+            Self::FivePointCoherent => 4,
+            Self::NinePointCoherent => 8,
+            Self::ThirteenPointCoherent => 12,
+            Self::SeventeenPointCoherent | Self::AdaptiveFourCycleCoherent => 16,
+            Self::AdaptiveFiveCycleCoherent => 20,
+            _ => 0,
         }
     }
 }
@@ -1011,6 +1054,8 @@ impl Default for VisualizerSettings {
             hybrid_match_adapt_seconds: 1.0,
             hybrid_match_max_correction_db: 12.0,
             render_mode: RenderMode::Flat,
+            flat_smoothing_semitones: 12.0,
+            flat_spectral_contrast: 1.0,
             spiral_ratio: SpiralRatio::Two,
             spiral_bass_outside: false,
             spiral_bar_height_percent: 100.0,
@@ -1079,12 +1124,22 @@ impl Default for VisualizerSettings {
 }
 
 impl VisualizerSettings {
-    fn spiral_contrast(&self) -> [f32; 2] {
-        if self.render_mode == RenderMode::Spiral && self.spiral_spectral_contrast > 1.0 {
-            [
+    fn spectral_contrast(&self) -> [f32; 2] {
+        match self.render_mode {
+            RenderMode::Flat if self.flat_spectral_contrast > 1.0 => {
+                [self.flat_smoothing_semitones, self.flat_spectral_contrast]
+            }
+            RenderMode::Spiral if self.spiral_spectral_contrast > 1.0 => [
                 self.spiral_smoothing_semitones,
                 self.spiral_spectral_contrast,
-            ]
+            ],
+            _ => [0.0, 1.0],
+        }
+    }
+
+    fn height_contrast(&self) -> [f32; 2] {
+        if self.render_mode == RenderMode::Spiral {
+            self.spectral_contrast()
         } else {
             [0.0, 1.0]
         }
@@ -1279,17 +1334,29 @@ impl VisualizerSettings {
             MIN_SPIRAL_BAR_HEIGHT_PERCENT,
             MAX_SPIRAL_BAR_HEIGHT_PERCENT,
         );
+        self.flat_smoothing_semitones = finite_clamp(
+            self.flat_smoothing_semitones,
+            defaults.flat_smoothing_semitones,
+            MIN_SMOOTHING_SEMITONES,
+            MAX_SMOOTHING_SEMITONES,
+        );
+        self.flat_spectral_contrast = finite_clamp(
+            self.flat_spectral_contrast,
+            defaults.flat_spectral_contrast,
+            1.0,
+            MAX_SPECTRAL_CONTRAST,
+        );
         self.spiral_smoothing_semitones = finite_clamp(
             self.spiral_smoothing_semitones,
             defaults.spiral_smoothing_semitones,
-            MIN_SPIRAL_SMOOTHING_SEMITONES,
-            MAX_SPIRAL_SMOOTHING_SEMITONES,
+            MIN_SMOOTHING_SEMITONES,
+            MAX_SMOOTHING_SEMITONES,
         );
         self.spiral_spectral_contrast = finite_clamp(
             self.spiral_spectral_contrast,
             defaults.spiral_spectral_contrast,
             1.0,
-            MAX_SPIRAL_CONTRAST,
+            MAX_SPECTRAL_CONTRAST,
         );
         if let Some([low, middle, high]) = self.spiral_diameter_percent {
             let gap = SPIRAL_DIAMETER_GAP_PERCENT;
@@ -1788,7 +1855,7 @@ impl SilenceTracker {
 /// floor. The 30 dB margin covers analyzer magnitudes above the sample peak.
 fn silence_threshold(settings: &VisualizerSettings) -> f32 {
     let floor_db = settings.low_db_floor.min(settings.high_db_floor);
-    let [_, contrast] = settings.spiral_contrast();
+    let [_, contrast] = settings.height_contrast();
     // The magnitude-to-dB conversion bottoms out at -120 dB, so that is the
     // lowest possible baseline and gives the largest possible contrast boost.
     let minimum_analyzer_db = -120.0;
@@ -1922,6 +1989,31 @@ fn fft_cadence_control(ui: &mut egui::Ui, settings: &mut VisualizerSettings) {
             }
         });
     ui.small("Updates FFT every selected number of visual frames; bars and peaks still animate every frame.");
+}
+
+fn spectral_contrast_controls(
+    ui: &mut egui::Ui,
+    smoothing_semitones: &mut f32,
+    contrast: &mut f32,
+    tooltip: &str,
+) {
+    ui.label("Spectral contrast");
+    ui.add(
+        egui::Slider::new(
+            smoothing_semitones,
+            MIN_SMOOTHING_SEMITONES..=MAX_SMOOTHING_SEMITONES,
+        )
+        .step_by(1.0)
+        .suffix(" semitones")
+        .text("Smoothing width"),
+    );
+    ui.add(
+        egui::Slider::new(contrast, 1.0..=MAX_SPECTRAL_CONTRAST)
+            .step_by(0.25)
+            .suffix("×")
+            .text("Contrast multiplier"),
+    )
+    .on_hover_text(tooltip);
 }
 
 fn draw_settings_panel(
@@ -2110,6 +2202,15 @@ fn draw_settings_panel(
                                         ResonatorMeasurement::PositionVelocity,
                                         ResonatorMeasurement::PositionVelocityPi2,
                                         ResonatorMeasurement::PositionPi2,
+                                        ResonatorMeasurement::ThreePointCoherent,
+                                        ResonatorMeasurement::FivePointCoherent,
+                                        ResonatorMeasurement::NinePointCoherent,
+                                        ResonatorMeasurement::ThirteenPointCoherent,
+                                        ResonatorMeasurement::SeventeenPointCoherent,
+                                        ResonatorMeasurement::AdaptiveFourCycleCoherent,
+                                        ResonatorMeasurement::AdaptiveFiveCycleCoherent,
+                                        ResonatorMeasurement::HalfCycleDifference,
+                                        ResonatorMeasurement::SignedHalfCycleDifference,
                                     ] {
                                         ui.selectable_value(
                                             &mut settings.resonator_measurement,
@@ -2129,6 +2230,33 @@ fn draw_settings_panel(
                             }
                             if settings.resonator_measurement == ResonatorMeasurement::PositionPi2 {
                                 ui.small("Uses position now and one quarter-cycle earlier: sqrt(x_now² + x_delayed²), with gain calibration. No velocity measurement. The delayed position can soften attacks and extend tails.");
+                            }
+                            if settings.resonator_measurement == ResonatorMeasurement::ThreePointCoherent {
+                                ui.small("Combines phase-aligned readings now, a quarter-cycle ago, and a half-cycle ago. This reduces some off-frequency leakage and can soften attacks, especially in bass. Q still controls separation of nearby tones.");
+                            }
+                            if settings.resonator_measurement == ResonatorMeasurement::FivePointCoherent {
+                                ui.small("Combines five phase-aligned readings one quarter-cycle apart. Gives stronger rejection at the same offsets as three-point, with a full cycle of history that can soften bass attacks and extend tails.");
+                            }
+                            if settings.resonator_measurement == ResonatorMeasurement::NinePointCoherent {
+                                ui.small("Combines nine phase-aligned readings one quarter-cycle apart. The two-cycle window increases off-frequency rejection and can soften bass attacks.");
+                            }
+                            if matches!(
+                                settings.resonator_measurement,
+                                ResonatorMeasurement::ThirteenPointCoherent | ResonatorMeasurement::SeventeenPointCoherent
+                            ) {
+                                ui.small("Uses quarter-cycle spacing across the full window. Longer windows reject more off-frequency leakage and can soften bass attacks.");
+                            }
+                            if matches!(
+                                settings.resonator_measurement,
+                                ResonatorMeasurement::AdaptiveFourCycleCoherent | ResonatorMeasurement::AdaptiveFiveCycleCoherent
+                            ) {
+                                ui.small("Uses one cycle through 100 Hz, then blends into longer windows up to 1 kHz. Above 1 kHz it uses the selected maximum cycle count.");
+                            }
+                            if settings.resonator_measurement == ResonatorMeasurement::HalfCycleDifference {
+                                ui.small("Compares now with half a cycle ago in both quadratures. Steady on-bin tones stay stable through zero crossings. It can reject tones an octave above the bin and can soften bass attacks.");
+                            }
+                            if settings.resonator_measurement == ResonatorMeasurement::SignedHalfCycleDifference {
+                                ui.small("Shows the signed half-cycle difference as bass pulses, then fades to steady magnitude before the display can alias faster pulses. Bars in the pulse range bypass output decay and bar gravity.");
                             }
                             ui.checkbox(
                                 &mut settings.resonator_multirate,
@@ -2641,26 +2769,12 @@ fn draw_settings_panel(
                         .suffix("%")
                         .text("Bar height scale"),
                     );
-                    ui.label("Spectral contrast");
-                    ui.add(
-                        egui::Slider::new(
-                            &mut settings.spiral_smoothing_semitones,
-                            MIN_SPIRAL_SMOOTHING_SEMITONES..=MAX_SPIRAL_SMOOTHING_SEMITONES,
-                        )
-                        .step_by(1.0)
-                        .suffix(" semitones")
-                        .text("Smoothing width"),
+                    spectral_contrast_controls(
+                        ui,
+                        &mut settings.spiral_smoothing_semitones,
+                        &mut settings.spiral_spectral_contrast,
+                        "Larger values lift peaks and deepen dips around the smooth baseline. 1× gives the original spectrum.",
                     );
-                    ui.add(
-                        egui::Slider::new(
-                            &mut settings.spiral_spectral_contrast,
-                            1.0..=MAX_SPIRAL_CONTRAST,
-                        )
-                        .step_by(0.25)
-                        .suffix("×")
-                        .text("Contrast multiplier"),
-                    )
-                    .on_hover_text("Larger values lift peaks and deepen dips around the smooth baseline. 1× gives the original spectrum.");
                     ui.label("Spiral diameter")
                         .on_hover_text("Percent of the largest diameter that fits in the window");
                     let mut diameters = settings.spiral_diameters_percent(settings.spiral_turns(sample_rate));
@@ -2689,6 +2803,13 @@ fn draw_settings_panel(
                     if settings.channel_mode == ChannelMode::StereoMirror {
                         ui.small("Left and right channel bars sit side by side along the spiral.");
                     }
+                } else if settings.render_mode == RenderMode::Flat {
+                    spectral_contrast_controls(
+                        ui,
+                        &mut settings.flat_smoothing_semitones,
+                        &mut settings.flat_spectral_contrast,
+                        "Brightens bars above their local baseline and dims bars below it. Bar and peak heights stay the same. 1× bypasses the effect.",
+                    );
                 }
                 ui.separator();
                 ui.checkbox(&mut settings.auto_output_sync, "Auto sync to audio output");
@@ -3316,9 +3437,10 @@ pub struct GpuState {
     started: Instant,
     output_latency_ms: Option<f32>,
     last_frame: Instant,
+    display_frame_interval: f32,
     last_bin_count: u32,
     last_db_range: [f32; 4],
-    last_spiral_contrast: [f32; 2],
+    last_height_contrast: [f32; 2],
     last_frequency_mapping: [f32; 4],
     last_analysis_method: AnalysisMethod,
     last_channel_mode: ChannelMode,
@@ -3878,9 +4000,10 @@ impl GpuState {
             output_latency_ms: None,
             started: Instant::now(),
             last_frame: Instant::now(),
+            display_frame_interval: 1.0 / 60.0,
             last_bin_count: initial_bin_count,
             last_db_range: settings.db_scale(),
-            last_spiral_contrast: settings.spiral_contrast(),
+            last_height_contrast: settings.height_contrast(),
             last_frequency_mapping: [
                 settings.min_frequency_hz,
                 settings.max_frequency_hz,
@@ -4395,6 +4518,9 @@ impl GpuState {
         let now = Instant::now();
         let frame_delta = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
+        // Average out frame jitter so the pulse range does not jump between bins.
+        self.display_frame_interval +=
+            (frame_delta - self.display_frame_interval) * (4.0 * frame_delta).min(1.0);
         let drained_sample_count = self.drain_audio(ring);
         let (delay_samples, resonator_alignment_delay) = self.analysis_delay();
         self.observe_audio(drained_sample_count, delay_samples);
@@ -4435,7 +4561,7 @@ impl GpuState {
         let bin_count = display_bin_count(&self.settings, self.size, self.sample_rate);
         let db_range = self.settings.db_scale();
         let db_range_changed = db_range != self.last_db_range;
-        let spiral_contrast = self.settings.spiral_contrast();
+        let height_contrast = self.settings.height_contrast();
         let frequency_mapping = [
             self.settings.min_frequency_hz,
             self.settings.max_frequency_hz,
@@ -4525,7 +4651,7 @@ impl GpuState {
             current_multirate_crossovers != self.last_multirate_crossovers;
         let reset_envelopes = mapping_changed
             || db_range_changed
-            || spiral_contrast != self.last_spiral_contrast
+            || height_contrast != self.last_height_contrast
             || method_changed
             || channel_mode_changed
             || delay_changed
@@ -4566,7 +4692,7 @@ impl GpuState {
         } as u32;
         self.last_bin_count = bin_count;
         self.last_db_range = db_range;
-        self.last_spiral_contrast = spiral_contrast;
+        self.last_height_contrast = height_contrast;
         self.last_frequency_mapping = frequency_mapping;
         self.last_analysis_method = self.settings.analysis_method;
         self.last_channel_mode = self.settings.channel_mode;
@@ -4771,6 +4897,11 @@ impl GpuState {
                 });
             }
         }
+        let direct_bar_end_hz = signed_pulse_end_hz(
+            &self.settings,
+            current_hybrid_bands.crossfade_low_hz,
+            self.display_frame_interval,
+        );
         for channel_index in 0..active_channel_count {
             let analyzer = &self.analyzers[channel_index];
             let mut params = analysis_params(
@@ -4787,6 +4918,7 @@ impl GpuState {
                 self.size,
             );
             params.gain = effective_gain;
+            params.resonator[3] = direct_bar_end_hz;
             self.queue
                 .write_buffer(&analyzer.params_buffer, 0, bytemuck::bytes_of(&params));
             self.queue.write_buffer(
@@ -5541,6 +5673,31 @@ fn create_peak_trail_targets(
     )
 }
 
+fn signed_pulse_end_hz(
+    settings: &VisualizerSettings,
+    hybrid_crossfade_low_hz: f32,
+    frame_interval: f32,
+) -> f32 {
+    if settings.resonator_measurement != ResonatorMeasurement::SignedHalfCycleDifference {
+        return 0.0;
+    }
+    let resonator_end_hz = match settings.analysis_method {
+        AnalysisMethod::ResonatorBank => f32::INFINITY,
+        AnalysisMethod::HybridResonatorFft => hybrid_crossfade_low_hz,
+        _ => return 0.0,
+    };
+    let frame_interval = if frame_interval > 0.0 {
+        frame_interval
+    } else {
+        1.0 / 60.0
+    };
+    let limited_interval = settings
+        .frame_rate_limit
+        .frames_per_second()
+        .map_or(frame_interval, |fps| 1.0 / fps as f32);
+    resonator_end_hz.min(0.5 / frame_interval.max(limited_interval))
+}
+
 fn analysis_params(
     settings: &VisualizerSettings,
     timing: [f32; 3],
@@ -5553,7 +5710,15 @@ fn analysis_params(
     let (resonator_stream, reset_resonators) = resonator_runtime;
     let fft_config = multirate_config(settings);
     let fft_crossovers = multirate_crossovers(settings);
-    let [smoothing_width, contrast] = settings.spiral_contrast();
+    let bands = hybrid_bands(settings, timing[0]);
+    let [smoothing_width, contrast] = settings.spectral_contrast();
+    let contrast_target = if contrast <= 1.0 {
+        0
+    } else if settings.render_mode == RenderMode::Flat {
+        2 // Brightness only
+    } else {
+        1 // Spectrum height
+    };
     AnalysisParams {
         sample_rate: timing[0],
         elapsed: timing[1],
@@ -5585,7 +5750,7 @@ fn analysis_params(
             settings.peak_hold_ms * 0.001,
         ],
         capture: [
-            u32::from(contrast > 1.0),
+            contrast_target,
             resonator_stream[0],
             u32::from(reset_resonators),
             u32::from(settings.resonator_multirate),
@@ -5643,7 +5808,7 @@ fn analysis_params(
             settings.resonator_q_50_hz,
             settings.resonator_q_10_khz,
             settings.resonator_measurement.shader_value(),
-            0.0,
+            signed_pulse_end_hz(settings, bands.crossfade_low_hz, timing[2]),
         ],
         resonator_decay: [
             settings.resonator_decay_db,
@@ -5652,27 +5817,24 @@ fn analysis_params(
             settings.peak_glow_full_scale_db,
         ],
         resonator_stream: resonator_stream[..4].try_into().unwrap(),
-        hybrid: {
-            let bands = hybrid_bands(settings, timing[0]);
-            [
-                bands.crossfade_low_hz,
-                bands.crossfade_high_hz,
-                if settings.analysis_method == AnalysisMethod::HybridResonatorFft {
-                    1.0
-                } else {
-                    0.0
-                },
-                bands.fft_split_hz,
-            ]
-        },
+        hybrid: [
+            bands.crossfade_low_hz,
+            bands.crossfade_high_hz,
+            if settings.analysis_method == AnalysisMethod::HybridResonatorFft {
+                1.0
+            } else {
+                0.0
+            },
+            bands.fft_split_hz,
+        ],
         resonator_stream_extra: [
             resonator_stream[4],
             u32::from(settings.resonator_five_stage),
-            quarter_energy_stride(settings, timing[0]) as u32,
-            0,
+            resonator_history_stride(settings, timing[0]) as u32,
+            settings.resonator_measurement.max_coherent_quarters(),
         ],
         hybrid_match_corrections,
-        spiral_contrast: [smoothing_width, contrast, 0.0, 0.0],
+        spectral_contrast: [smoothing_width, contrast, 0.0, 0.0],
     }
 }
 
@@ -5826,13 +5988,21 @@ fn multirate_config(settings: &VisualizerSettings) -> MultirateConfig {
     }
 }
 
-fn quarter_energy_stride(settings: &VisualizerSettings, sample_rate: f32) -> usize {
+fn resonator_history_stride(settings: &VisualizerSettings, sample_rate: f32) -> usize {
+    if !matches!(
+        settings.analysis_method,
+        AnalysisMethod::ResonatorBank | AnalysisMethod::HybridResonatorFft
+    ) {
+        return 0;
+    }
+    let quarters = settings.resonator_measurement.max_coherent_quarters() as usize;
+    if quarters > 0 {
+        // Two floats per phasor, up to 16 entries per quarter-cycle, plus interpolation.
+        return 2 * (16 * quarters + 2);
+    }
     if !matches!(
         settings.resonator_measurement,
         ResonatorMeasurement::PositionVelocityPi2 | ResonatorMeasurement::PositionPi2
-    ) || !matches!(
-        settings.analysis_method,
-        AnalysisMethod::ResonatorBank | AnalysisMethod::HybridResonatorFft
     ) {
         return 0;
     }
@@ -5862,7 +6032,7 @@ fn resource_mode(settings: &VisualizerSettings, sample_rate: f32) -> ResourceMod
         settings.resonator_multirate,
         settings.resonator_five_stage,
         fft_magnitude_count(settings),
-        quarter_energy_stride(settings, sample_rate),
+        resonator_history_stride(settings, sample_rate),
         sample_rate as u32,
     )
 }
@@ -6025,7 +6195,7 @@ fn create_analyzer_channel(
     let spectrum_buffer = storage_buffer(
         device,
         &format!("{prefix} spectrum bins"),
-        // The active bins are followed by pre-crop dB data for spiral contrast.
+        // The active bins are followed by pre-crop dB data for spectral contrast.
         MAX_BIN_COUNT as u64 * 8,
     );
     let display_spectrum_buffer = storage_buffer(
@@ -6052,7 +6222,7 @@ fn create_analyzer_channel(
         device,
         &format!("{prefix} analysis auxiliary state"),
         MAX_BIN_COUNT as u64 * 16
-            + (quarter_energy_stride(settings, initial_params.sample_rate) as u64
+            + (resonator_history_stride(settings, initial_params.sample_rate) as u64
                 * MAX_BIN_COUNT as u64)
                 .max(4),
     );
@@ -6583,34 +6753,89 @@ mod tests {
     }
 
     #[test]
-    fn spectral_contrast_defaults_to_bypass_and_is_spiral_only() {
-        let mut settings =
-            serde_json::from_str::<VisualizerSettings>(r#"{"render_mode":"Spiral"}"#)
-                .unwrap()
-                .sanitized();
-        assert_eq!(settings.spiral_smoothing_semitones, 12.0);
-        assert_eq!(settings.spiral_contrast(), [0.0, 1.0]);
+    fn spectral_contrast_settings_are_saved_separately_for_flat_and_spiral() {
+        let legacy = r#"{"spiral_smoothing_semitones":24.0,"spiral_spectral_contrast":2.25}"#;
+        let mut settings = serde_json::from_str::<VisualizerSettings>(legacy)
+            .unwrap()
+            .sanitized();
+        assert_eq!(settings.flat_smoothing_semitones, 12.0);
+        assert_eq!(settings.spectral_contrast(), [0.0, 1.0]);
         let original_threshold = silence_threshold(&settings);
-        settings.spiral_smoothing_semitones = 24.0;
-        settings.spiral_spectral_contrast = 2.25;
-        assert_eq!(settings.spiral_contrast(), [24.0, 2.25]);
+        settings.render_mode = RenderMode::Spiral;
+        assert_eq!(settings.spectral_contrast(), [24.0, 2.25]);
         assert!(silence_threshold(&settings) < original_threshold);
+
         settings.render_mode = RenderMode::Flat;
-        assert_eq!(settings.spiral_contrast(), [0.0, 1.0]);
+        settings.flat_smoothing_semitones = 2.0;
+        settings.flat_spectral_contrast = 5.0;
+        let saved = serde_json::to_string(&settings).unwrap();
+        let mut restored = serde_json::from_str::<VisualizerSettings>(&saved)
+            .unwrap()
+            .sanitized();
+        assert_eq!(restored.spectral_contrast(), [3.0, 4.0]);
+        assert_eq!(restored.height_contrast(), [0.0, 1.0]);
+        assert_eq!(silence_threshold(&restored), original_threshold);
+        restored.render_mode = RenderMode::Spiral;
+        assert_eq!(restored.spectral_contrast(), [24.0, 2.25]);
+        restored.render_mode = RenderMode::Surface3d;
+        assert_eq!(restored.spectral_contrast(), [0.0, 1.0]);
+        assert_eq!(silence_threshold(&restored), original_threshold);
     }
 
     #[test]
-    fn quarter_cycle_history_is_allocated_only_for_selected_resonators() {
+    fn history_is_allocated_only_for_resonator_measurements_that_use_it() {
         let mut settings = VisualizerSettings::default();
-        assert_eq!(quarter_energy_stride(&settings, 48000.0), 0);
+        assert_eq!(resonator_history_stride(&settings, 48000.0), 0);
         settings.resonator_measurement = ResonatorMeasurement::PositionVelocityPi2;
-        assert_eq!(quarter_energy_stride(&settings, 48000.0), 49);
+        assert_eq!(resonator_history_stride(&settings, 48000.0), 49);
         settings.resonator_measurement = ResonatorMeasurement::PositionPi2;
-        assert_eq!(quarter_energy_stride(&settings, 48000.0), 49);
+        assert_eq!(resonator_history_stride(&settings, 48000.0), 49);
         settings.resonator_multirate = false;
-        assert_eq!(quarter_energy_stride(&settings, 48000.0), 752);
+        assert_eq!(resonator_history_stride(&settings, 48000.0), 752);
+        settings.resonator_measurement = ResonatorMeasurement::ThreePointCoherent;
+        assert_eq!(resonator_history_stride(&settings, 48000.0), 68);
+        assert_eq!(resonator_history_stride(&settings, 384000.0), 68);
+        settings.resonator_measurement = ResonatorMeasurement::HalfCycleDifference;
+        assert_eq!(resonator_history_stride(&settings, 384000.0), 68);
+        settings.resonator_measurement = ResonatorMeasurement::SignedHalfCycleDifference;
+        assert_eq!(resonator_history_stride(&settings, 48000.0), 68);
+        settings.resonator_measurement = ResonatorMeasurement::FivePointCoherent;
+        assert_eq!(resonator_history_stride(&settings, 48000.0), 132);
+        assert_eq!(resonator_history_stride(&settings, 384000.0), 132);
+        settings.resonator_measurement = ResonatorMeasurement::NinePointCoherent;
+        assert_eq!(resonator_history_stride(&settings, 48000.0), 260);
+        assert_eq!(resonator_history_stride(&settings, 384000.0), 260);
+        for (measurement, stride) in [
+            (ResonatorMeasurement::ThirteenPointCoherent, 388),
+            (ResonatorMeasurement::SeventeenPointCoherent, 516),
+            (ResonatorMeasurement::AdaptiveFourCycleCoherent, 516),
+            (ResonatorMeasurement::AdaptiveFiveCycleCoherent, 644),
+        ] {
+            settings.resonator_measurement = measurement;
+            assert_eq!(resonator_history_stride(&settings, 48000.0), stride);
+            assert_eq!(resonator_history_stride(&settings, 384000.0), stride);
+        }
         settings.analysis_method = AnalysisMethod::MultirateFft;
-        assert_eq!(quarter_energy_stride(&settings, 48000.0), 0);
+        assert_eq!(resonator_history_stride(&settings, 48000.0), 0);
+    }
+
+    #[test]
+    fn signed_pulses_stop_at_half_the_effective_display_rate() {
+        let mut settings = VisualizerSettings {
+            resonator_measurement: ResonatorMeasurement::SignedHalfCycleDifference,
+            ..VisualizerSettings::default()
+        };
+        assert!((signed_pulse_end_hz(&settings, 800.0, 1.0 / 60.0) - 30.0).abs() < 0.001);
+        assert!((signed_pulse_end_hz(&settings, 800.0, 1.0 / 120.0) - 60.0).abs() < 0.001);
+        settings.frame_rate_limit = FrameRateLimit::Fps40;
+        assert_eq!(signed_pulse_end_hz(&settings, 800.0, 1.0 / 120.0), 20.0);
+        assert_eq!(signed_pulse_end_hz(&settings, 18.0, 1.0 / 120.0), 18.0);
+        settings.analysis_method = AnalysisMethod::ResonatorBank;
+        settings.frame_rate_limit = FrameRateLimit::Display;
+        settings.max_frequency_hz = 20.0;
+        assert!((signed_pulse_end_hz(&settings, 0.0, 1.0 / 60.0) - 30.0).abs() < 0.001);
+        settings.analysis_method = AnalysisMethod::MultirateFft;
+        assert_eq!(signed_pulse_end_hz(&settings, 800.0, 1.0 / 120.0), 0.0);
     }
 
     #[test]
@@ -7038,7 +7263,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires a Metal GPU"]
-    fn gpu_spiral_contrast_enhances_uncropped_levels_on_the_log_frequency_axis() {
+    fn gpu_spectral_contrast_uses_the_log_frequency_axis_for_height_and_light() {
         pollster::block_on(async {
             let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
                 backends: wgpu::Backends::METAL,
@@ -7056,11 +7281,13 @@ mod tests {
                 &device,
                 &pipeline_layout,
                 &shader,
-                "spiral",
+                "spectral contrast",
                 "compose_display",
             );
             let mut settings = VisualizerSettings {
-                render_mode: RenderMode::Spiral,
+                flat_smoothing_semitones: 3.0,
+                spiral_smoothing_semitones: 24.0,
+                spiral_spectral_contrast: 2.25,
                 min_frequency_hz: 40.0,
                 max_frequency_hz: 10_240.0,
                 low_db_floor: -60.0,
@@ -7112,10 +7339,13 @@ mod tests {
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             );
             let readback = buffer(
-                size,
+                size * 2,
                 wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             );
-            let auxiliary = storage_buffer(&device, "highlights", MAX_BIN_COUNT as u64 * 16);
+            let auxiliary = buffer(
+                u64::from(MAX_BIN_COUNT) * 64,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            );
             let unused_read = storage_buffer(&device, "unused input", 4);
             let unused_write = storage_buffer(&device, "unused scratch", 4);
             let group = create_compute_channel_bind_group(
@@ -7134,9 +7364,16 @@ mod tests {
                     &auxiliary,
                 ],
             );
-            for (width, multiplier) in [(12.0, 1.0), (3.0, 2.25), (24.0, 2.25)] {
-                settings.spiral_smoothing_semitones = width;
-                settings.spiral_spectral_contrast = multiplier;
+            for (mode, width, multiplier) in [
+                (RenderMode::Flat, 3.0, 2.5),
+                (RenderMode::Flat, 3.0, 1.0),
+                (RenderMode::Spiral, 24.0, 2.25),
+                (RenderMode::Surface3d, 12.0, 1.0),
+            ] {
+                settings.render_mode = mode;
+                if mode == RenderMode::Flat {
+                    settings.flat_spectral_contrast = multiplier;
+                }
                 let params = analysis_params(
                     &settings,
                     [48_000.0, 0.0, 0.0],
@@ -7155,6 +7392,8 @@ mod tests {
                     pass.dispatch_workgroups(bin_count.div_ceil(64), 1, 1);
                 }
                 encoder.copy_buffer_to_buffer(&display, 0, &readback, 0, size);
+                let lighting_offset = u64::from(MAX_BIN_COUNT) * 3 * 16;
+                encoder.copy_buffer_to_buffer(&auxiliary, lighting_offset, &readback, size, size);
                 queue.submit([encoder.finish()]);
                 let (send, receive) = std::sync::mpsc::channel();
                 readback
@@ -7165,7 +7404,8 @@ mod tests {
                 device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
                 receive.recv().unwrap().unwrap();
                 let mapped = readback.slice(..).get_mapped_range();
-                let bars: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
+                let results: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
+                let (bars, lighting) = results.split_at(bin_count as usize);
                 for (bin, point) in source.iter().enumerate() {
                     let sigma = width / (2.354_82 * 96.0);
                     let (mut weighted, mut weights) = (0.0, 0.0);
@@ -7180,17 +7420,28 @@ mod tests {
                         weighted += weight * sample[0];
                         weights += weight;
                     }
-                    let expected =
+                    let contrasted =
                         crop(point[0] + (multiplier - 1.0) * (point[0] - weighted / weights));
+                    let raw = crop(point[0]);
+                    let (height, brightness_delta) = match mode {
+                        RenderMode::Flat => (raw, contrasted - raw),
+                        RenderMode::Spiral => (contrasted, 0.0),
+                        RenderMode::Surface3d => (raw, 0.0),
+                    };
                     assert!(
-                        (bars[bin][0] - expected).abs() < 0.0001,
-                        "bin {bin}, width {width}"
+                        (bars[bin][0] - height).abs() < 0.0001
+                            && (bars[bin][2] - height).abs() < 0.0001,
+                        "{mode:?}, bar and peak height at bin {bin}, width {width}"
+                    );
+                    assert!(
+                        (lighting[bin][0] - brightness_delta).abs() < 0.0001,
+                        "{mode:?}, brightness at bin {bin}, width {width}"
                     );
                 }
-                if width == 3.0 {
+                if mode == RenderMode::Spiral {
                     assert!(
                         bars[104][0] > 0.0,
-                        "contrast should reveal a peak below the floor"
+                        "height contrast should reveal a peak below the floor"
                     );
                 }
                 drop(mapped);
@@ -7427,6 +7678,7 @@ mod tests {
             let settings = VisualizerSettings {
                 render_mode: RenderMode::Spiral,
                 spiral_ratio: ratio,
+                resonator_measurement: ResonatorMeasurement::NinePointCoherent,
                 spiral_bass_outside: true,
                 spiral_bar_height_percent: 1000.0,
                 spiral_diameter_percent: Some([25.0, 50.0, 75.0]),

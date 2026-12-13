@@ -23,7 +23,7 @@ struct Params {
     hybrid: vec4<f32>,
     resonator_stream_extra: vec4<u32>,
     hybrid_match_corrections: vec4<f32>,
-    spiral_contrast: vec4<f32>,
+    spectral_contrast: vec4<f32>,
 }
 
 @group(0) @binding(1) var<storage, read_write> spectrum: array<vec4<f32>>;
@@ -33,6 +33,8 @@ struct Params {
 
 const MAX_BIN_COUNT: u32 = 2048u;
 const HIGHLIGHT_OFFSET: u32 = MAX_BIN_COUNT * 3u;
+const HEIGHT_CONTRAST: u32 = 1u;
+const BRIGHTNESS_CONTRAST: u32 = 2u;
 fn local_db_range(t: f32) -> vec2<f32> {
     return mix(params.db_scale.xz, params.db_scale.yw, smoothstep(0.0, 1.0, t));
 }
@@ -50,6 +52,14 @@ fn focused_log_frequency_t(display_t: f32) -> f32 {
     return 1.0 / (1.0 + exp(-source_logit));
 }
 
+fn resonator_frequency_at_bin(bin: u32) -> vec2<f32> {
+    let display_t = f32(bin) / f32(max(params.bin_count - 1u, 1u));
+    let frequency_t = focused_log_frequency_t(display_t);
+    let lower = params.frequency_range.x;
+    let upper = min(params.frequency_range.y, params.sample_rate * 0.48);
+    return vec2(lower * pow(upper / lower, frequency_t), frequency_t);
+}
+
 fn frequency_at_bin(bin: u32) -> vec2<f32> {
     if (params.perception.x > 0.5) {
         let lower = params.frequency_range.x;
@@ -61,11 +71,7 @@ fn frequency_at_bin(bin: u32) -> vec2<f32> {
         let frequency_t = clamp(log2(frequency / lower) / log2(upper / lower), 0.0, 1.0);
         return vec2(frequency, frequency_t);
     }
-    let display_t = f32(bin) / f32(max(params.bin_count - 1u, 1u));
-    let frequency_t = focused_log_frequency_t(display_t);
-    let lower = params.frequency_range.x;
-    let upper = min(params.frequency_range.y, params.sample_rate * 0.48);
-    return vec2(lower * pow(upper / lower, frequency_t), frequency_t);
+    return resonator_frequency_at_bin(bin);
 }
 
 fn contrast_bin_at_or_above(t: f32) -> u32 {
@@ -89,7 +95,7 @@ fn contrast_baseline(point: vec2<f32>) -> f32 {
     let upper_hz = min(params.frequency_range.y, params.sample_rate * 0.48);
     let semitones = 12.0 * log2(upper_hz / params.frequency_range.x);
     // Convert full width at half maximum to standard deviation in log-frequency units.
-    let sigma = params.spiral_contrast.x / (2.35482005 * semitones);
+    let sigma = params.spectral_contrast.x / (2.35482005 * semitones);
     let low = max(point.y - 3.0 * sigma, 0.0);
     let high = min(point.y + 3.0 * sigma, 1.0);
     let first_bin = max(contrast_bin_at_or_above(low), 1u) - 1u;
@@ -116,12 +122,14 @@ fn contrast_baseline(point: vec2<f32>) -> f32 {
 fn compose_display(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= params.bin_count) { return; }
     let raw = spectrum[id.x];
-    let contrast_enabled = params.capture.x != 0u;
+    let contrast_target = params.capture.x;
     var contrast_input: vec4<f32>;
-    var frequency_t: f32;
-    if (contrast_enabled) {
+    if (contrast_target != 0u) {
         // The analyzer supplies dB, log-frequency position, compression and tone scale.
         contrast_input = spectrum[params.bin_count + id.x];
+    }
+    var frequency_t: f32;
+    if (contrast_target == HEIGHT_CONTRAST) {
         frequency_t = contrast_input.y;
     } else {
         frequency_t = frequency_at_bin(id.x).y;
@@ -130,15 +138,27 @@ fn compose_display(@builtin(global_invocation_id) id: vec3<u32>) {
     let db_span = max(db_range.y - db_range.x, 0.001);
     let previous_display = display_spectrum[id.x];
     var measured = raw.x;
-    if (contrast_enabled) {
+    var brightness_delta = 0.0;
+    if (contrast_target != 0u) {
         let baseline = contrast_baseline(contrast_input.xy);
-        let db = contrast_input.x + (params.spiral_contrast.y - 1.0) * (contrast_input.x - baseline);
-        let level = clamp((db - db_range.x) / db_span, 0.0, 1.0);
-        measured = pow(level, contrast_input.z) * contrast_input.w;
+        let db = contrast_input.x + (params.spectral_contrast.y - 1.0) * (contrast_input.x - baseline);
+        let contrast_range = local_db_range(contrast_input.y);
+        let level = clamp((db - contrast_range.x) / max(contrast_range.y - contrast_range.x, 0.001), 0.0, 1.0);
+        let contrasted = pow(level, contrast_input.z) * contrast_input.w;
+        if (contrast_target == BRIGHTNESS_CONTRAST) {
+            // Offset the light from the displayed level so it follows the bar's decay.
+            brightness_delta = contrasted - measured;
+        } else {
+            measured = contrasted;
+        }
     }
     var displayed = previous_display.x;
     var bar_velocity = raw.y;
-    if (params.perception.y > 0.5) {
+    var direct_bar = false;
+    if (params.resonator.w > 0.0) {
+        direct_bar = resonator_frequency_at_bin(id.x).x < params.resonator.w;
+    }
+    if (params.perception.y > 0.5 || direct_bar) {
         displayed = measured;
         bar_velocity = 0.0;
     } else if (measured >= displayed) {
@@ -226,6 +246,7 @@ fn compose_display(@builtin(global_invocation_id) id: vec3<u32>) {
         rise_highlight = min(rise_highlight + onset, 1.0);
         bar_rise_highlight = min(bar_rise_highlight + onset, 1.0);
     }
+    auxiliary[HIGHLIGHT_OFFSET + id.x].x = brightness_delta;
     auxiliary[HIGHLIGHT_OFFSET + id.x].z = rise_highlight;
     auxiliary[HIGHLIGHT_OFFSET + id.x].w = bar_rise_highlight;
 

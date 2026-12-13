@@ -20,7 +20,18 @@ use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
+    fn va_window_enable_button_auto_hide(ns_view: *mut std::ffi::c_void);
     fn va_window_set_square(ns_view: *mut std::ffi::c_void, square: bool);
+}
+
+#[cfg(target_os = "macos")]
+pub fn enable_button_auto_hide(window: &Window) {
+    if let Ok(handle) = window.window_handle()
+        && let RawWindowHandle::AppKit(handle) = handle.as_raw()
+    {
+        // SAFETY: the view is borrowed from a live window on the event-loop thread.
+        unsafe { va_window_enable_button_auto_hide(handle.ns_view.as_ptr()) };
+    }
 }
 
 #[cfg(target_os = "macos")]

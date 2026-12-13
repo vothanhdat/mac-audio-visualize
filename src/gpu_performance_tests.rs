@@ -613,6 +613,148 @@ fn gpu_bar_render_optimization_preserves_pixels() {
     });
 }
 
+#[test]
+#[ignore = "requires Metal; checks rendered bar brightness, geometry, and peak markers"]
+fn gpu_flat_spectral_contrast_changes_only_bar_light() {
+    pollster::block_on(async {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::METAL,
+            ..Default::default()
+        });
+        let adapter = instance.request_adapter(&Default::default()).await.unwrap();
+        let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
+        let (compute_layout, render_layout) = analyzer_layouts(&device);
+        let compute_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                bind_group_layouts: &[&compute_layout],
+                ..Default::default()
+            });
+        let render_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                bind_group_layouts: &[&render_layout],
+                ..Default::default()
+            });
+        let analysis = device.create_shader_module(wgpu::include_wgsl!("analysis.wgsl"));
+        let compose = compute_pipeline(
+            &device,
+            &compute_pipeline_layout,
+            &analysis,
+            "display",
+            "compose_display",
+        );
+        let visualizer = device.create_shader_module(wgpu::include_wgsl!("visualizer.wgsl"));
+        let pipelines = build_bar_pipelines(
+            &device,
+            &render_pipeline_layout,
+            &visualizer,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+        );
+
+        let size = PhysicalSize::new(256, 192);
+        let bins = 32;
+        let mut settings = VisualizerSettings {
+            flat_smoothing_semitones: 12.0,
+            min_frequency_hz: 40.0,
+            max_frequency_hz: 10_240.0,
+            low_db_floor: -60.0,
+            high_db_floor: -60.0,
+            max_brightness: 1.0,
+            bar_top_fade_percent: 0.0,
+            rise_highlight: false,
+            ..Default::default()
+        };
+        let params = |settings: &VisualizerSettings| {
+            analysis_params(
+                settings,
+                [48_000.0, 0.0, 0.0],
+                bins,
+                true,
+                ([0; 5], true),
+                [0.0; 4],
+                size,
+            )
+        };
+        let analyzers = [create_analyzer_channel(
+            &device,
+            &compute_layout,
+            &render_layout,
+            &params(&settings),
+            HISTORY_SAMPLE_COUNT,
+            0,
+            1.0,
+            &settings,
+        )];
+        let (peak_bin, dip_bin) = (8, 24);
+        let levels: Vec<f32> = (0..bins)
+            .map(|bin| match bin {
+                bin if bin == peak_bin => 0.8,
+                bin if bin == dip_bin => 0.35,
+                _ => 0.55,
+            })
+            .collect();
+        let spectrum: Vec<[f32; 4]> = levels
+            .iter()
+            .map(|&level| [level, 0.0, 0.0, 0.0])
+            .chain(levels.iter().enumerate().map(|(bin, &level)| {
+                [
+                    60.0 * (level - 1.0),
+                    bin as f32 / (bins - 1) as f32,
+                    1.0,
+                    1.0,
+                ]
+            }))
+            .collect();
+        queue.write_buffer(
+            &analyzers[0].spectrum_buffer,
+            0,
+            bytemuck::cast_slice(&spectrum),
+        );
+        let [(original, original_peaks), (contrasted, contrasted_peaks)] =
+            [1.0, 2.5].map(|multiplier| {
+                settings.flat_spectral_contrast = multiplier;
+                queue.write_buffer(
+                    &analyzers[0].params_buffer,
+                    0,
+                    bytemuck::bytes_of(&params(&settings)),
+                );
+                let mut encoder = device.create_command_encoder(&Default::default());
+                compose_for(&mut encoder, &compose, &analyzers, bins);
+                queue.submit([encoder.finish()]);
+                let draw = |layers| {
+                    read_bar_render(
+                        &device,
+                        &queue,
+                        size,
+                        wgpu::Color::TRANSPARENT,
+                        &analyzers,
+                        layers,
+                        bins,
+                        false,
+                    )
+                };
+                (draw(&pipelines[1..2]), draw(&pipelines[2..]))
+            });
+        assert_eq!(original_peaks, contrasted_peaks);
+        assert!(
+            original
+                .chunks_exact(4)
+                .zip(contrasted.chunks_exact(4))
+                .all(|(a, b)| a[3] == b[3])
+        );
+        let light = |pixels: &[u8], bin| {
+            let bin_width = size.width / bins;
+            let x = bin * bin_width + bin_width / 2;
+            let offset = ((140 * size.width + x) * 4) as usize;
+            pixels[offset..offset + 3]
+                .iter()
+                .map(|&channel| u32::from(channel))
+                .sum::<u32>()
+        };
+        assert!(light(&contrasted, peak_bin) > light(&original, peak_bin));
+        assert!(light(&contrasted, dip_bin) < light(&original, dip_bin));
+    });
+}
+
 fn compose_for(
     encoder: &mut wgpu::CommandEncoder,
     pipeline: &wgpu::ComputePipeline,

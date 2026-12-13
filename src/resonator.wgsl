@@ -29,13 +29,14 @@ struct ResonatorState {
     value: vec2<f32>,
     processed_samples: f32,
     last_sample: f32,
-    energy_cursor: u32,
-    energy_filled: u32,
+    history_cursor: u32,
+    history_filled: u32,
     paired_energy: f32,
+    history_elapsed: u32,
 }
 
-// Keep energy history after the shared 64-byte-per-bin auxiliary reservation.
-// Display highlights occupy the unused tail of this reservation.
+// Keep measurement history after the shared 64-byte-per-bin auxiliary reservation.
+// Display lighting occupies the unused tail of this reservation.
 struct ResonatorAuxiliary {
     states: array<ResonatorState, 2048>, // 40-byte stride
     reserved: array<vec4<f32>, 3072>,
@@ -140,6 +141,113 @@ fn measured_phasor(
     return (state - complex_multiply(image, complex_conjugate(state))) / denominator;
 }
 
+struct ResonatorFilter {
+    rotation: vec2<f32>,
+    phase: f32,
+    decay_exponent: f32,
+    input_weight: f32,
+}
+
+struct PhasorHistory {
+    offset: u32,
+    capacity: u32,
+    step: u32,
+}
+
+fn corrected_history_sample(
+    state: ResonatorState, tuning: ResonatorFilter, history: PhasorHistory, steps_back: u32,
+) -> vec2<f32> {
+    let slot = (state.history_cursor + history.capacity - 1u - steps_back) % history.capacity;
+    let offset = history.offset + 2u * slot;
+    let value = vec2(auxiliary.history[offset], auxiliary.history[offset + 1u]);
+    let lag = f32(state.history_elapsed + steps_back * history.step);
+    let angle = tuning.phase * lag;
+    let oscillator = complex_multiply(state.oscillator, vec2(cos(angle), sin(angle)));
+    return measured_phasor(value, oscillator, tuning.rotation, tuning.phase,
+        tuning.decay_exponent, tuning.input_weight, state.processed_samples - lag);
+}
+
+fn delayed_phasor(
+    state: ResonatorState, tuning: ResonatorFilter, history: PhasorHistory, delay: f32,
+) -> vec2<f32> {
+    let steps = (delay - f32(state.history_elapsed)) / f32(history.step);
+    let low = u32(floor(steps));
+    let recent = corrected_history_sample(state, tuning, history, low);
+    if (fract(steps) == 0.0) { return recent; }
+    let older = corrected_history_sample(state, tuning, history, low + 1u);
+    // Remove the counter-rotating image before interpolating. For a settled
+    // on-bin tone the corrected phasor is constant, even near Nyquist.
+    return mix(recent, older, fract(steps));
+}
+
+struct CoherentWindow {
+    short_quarters: u32,
+    long_quarters: u32,
+    long_mix: f32,
+}
+
+fn coherent_window(max_quarters: u32, frequency: f32) -> CoherentWindow {
+    if (params.resonator.z < 11.5) {
+        return CoherentWindow(max_quarters, max_quarters, 0.0);
+    }
+    let progress = clamp(log2(frequency / 100.0) / log2(10.0), 0.0, 1.0);
+    let cycles = mix(1.0, f32(max_quarters / 4u), progress);
+    let short_quarters = 4u * u32(floor(cycles));
+    let long_quarters = 4u * u32(ceil(cycles));
+    return CoherentWindow(short_quarters, long_quarters, fract(cycles));
+}
+
+fn coherent_amplitude(
+    state: ResonatorState, tuning: ResonatorFilter, history: PhasorHistory,
+    quarter_delay: f32, window: CoherentWindow, signed_mix: f32,
+) -> f32 {
+    let now = measured_phasor(state.value, state.oscillator, tuning.rotation, tuning.phase,
+        tuning.decay_exponent, tuning.input_weight, state.processed_samples);
+    // Fade in each window only once its oldest interpolated tap is available.
+    let oldest_short = f32(window.short_quarters) * quarter_delay;
+    let ready = oldest_short + 2.0 * f32(history.step);
+    let blend = smoothstep(ready, ready + quarter_delay, state.processed_samples);
+    if (window.short_quarters == 2u && params.resonator.z > 5.5) {
+        // A half-cycle flips the carrier sign. Subtracting the physical
+        // quadratures is equivalent to averaging in the demodulated frame.
+        var phasor = now;
+        if (blend > 0.0) {
+            let oldest = delayed_phasor(state, tuning, history, oldest_short);
+            phasor = mix(now, 0.5 * (now + oldest), blend);
+        }
+        let magnitude = length(phasor);
+        if (signed_mix > 0.0) {
+            let carrier = complex_multiply(state.oscillator, complex_conjugate(tuning.rotation));
+            return mix(magnitude, dot(phasor, carrier), signed_mix);
+        }
+        return magnitude;
+    }
+    if (blend <= 0.0) { return length(now); }
+
+    let oldest_long = f32(window.long_quarters) * quarter_delay;
+    let ready_long = oldest_long + 2.0 * f32(history.step);
+    let long_mix = window.long_mix
+        * smoothstep(ready_long, ready_long + quarter_delay, state.processed_samples);
+    let last_tap = select(window.short_quarters, window.long_quarters, long_mix > 0.0);
+    let orders = vec2(f32(window.short_quarters), f32(window.long_quarters));
+    // Generate normalized binomial weights and reuse each delayed reading in both windows.
+    var weights = exp2(-orders);
+    var short_sum = weights.x * now;
+    var long_sum = weights.y * now;
+    for (var tap = 1u; tap <= last_tap; tap += 1u) {
+        let k = f32(tap);
+        weights *= max(orders + vec2(1.0 - k), vec2(0.0)) / k;
+        let sample = delayed_phasor(state, tuning, history, k * quarter_delay);
+        short_sum += weights.x * sample;
+        long_sum += weights.y * sample;
+    }
+
+    // The windows have different phase delays. Blend their levels after
+    // measuring each coherently so the crossfade cannot cancel the two windows.
+    let short_level = length(mix(now, short_sum, blend));
+    return mix(short_level, length(long_sum), long_mix);
+}
+
 // Coefficients for A² = calibrated (position² + quadrature_velocity²).
 // Use the recurrence instead of subtracting adjacent positions near DC.
 fn position_velocity_coefficients(rotation: vec2<f32>, input_weight: f32) -> vec3<f32> {
@@ -221,9 +329,10 @@ fn resonate(@builtin(global_invocation_id) id: vec3<u32>) {
         state.value = vec2(0.0);
         state.processed_samples = 0.0;
         state.last_sample = 0.0;
-        state.energy_cursor = 0u;
-        state.energy_filled = 0u;
+        state.history_cursor = 0u;
+        state.history_filled = 0u;
         state.paired_energy = 0.0;
+        state.history_elapsed = 0u;
     }
 
     var rate_divisor = 1u;
@@ -261,11 +370,20 @@ fn resonate(@builtin(global_invocation_id) id: vec3<u32>) {
     let input_weight = one_minus_exp_negative(decay_exponent);
     let full_rate_start = MAX_SAMPLE_COUNT - min(new_count, MAX_SAMPLE_COUNT);
 
-    let pair_measurement = params.resonator.z > 2.5;
+    let max_quarters = params.resonator_stream_extra.w;
+    let coherent_measurement = max_quarters > 0u;
+    let show_signed_pulse = frequency < params.resonator.w;
+    let pair_measurement = params.resonator.z > 2.5 && !coherent_measurement;
     let position_only = params.resonator.z > 3.5;
     let energy_stride = params.resonator_stream_extra.z;
     let energy_offset = bin * energy_stride;
     let quarter_delay = effective_rate / (4.0 * frequency);
+    let window = coherent_window(max_quarters, frequency);
+    let oldest_delay = f32(window.long_quarters) * quarter_delay;
+    // Keep at least eight samples per quarter-cycle when decimating. A
+    // quarter-cycle spans less than 16 stored steps even at high input rates.
+    let history_step = max(1u, u32(floor(quarter_delay / 8.0)));
+    let phasor_history = PhasorHistory(energy_offset, energy_stride / 2u, history_step);
     let delay_low = u32(floor(quarter_delay));
     let delay_fraction = fract(quarter_delay);
     var energy_coefficients = vec3(0.0);
@@ -286,7 +404,16 @@ fn resonate(@builtin(global_invocation_id) id: vec3<u32>) {
         let mixed = state.oscillator * sample;
         state.value += input_weight * (mixed - state.value);
         state.oscillator = complex_multiply(state.oscillator, rotation);
-        if (pair_measurement) {
+        if (coherent_measurement) {
+            state.history_elapsed += 1u;
+            if (state.history_elapsed == history_step) {
+                let offset = phasor_history.offset + 2u * state.history_cursor;
+                auxiliary.history[offset] = state.value.x;
+                auxiliary.history[offset + 1u] = state.value.y;
+                state.history_cursor = (state.history_cursor + 1u) % phasor_history.capacity;
+                state.history_elapsed = 0u;
+            }
+        } else if (pair_measurement) {
             var current = 0.0;
             if (position_only) {
                 let previous_oscillator = complex_multiply(state.oscillator, complex_conjugate(rotation));
@@ -295,11 +422,11 @@ fn resonate(@builtin(global_invocation_id) id: vec3<u32>) {
                 current = position_velocity_energy(state.value, state.oscillator,
                     rotation, energy_coefficients, sample);
             }
-            auxiliary.history[energy_offset + state.energy_cursor] = current;
-            state.energy_filled = min(state.energy_filled + 1u, energy_stride);
+            auxiliary.history[energy_offset + state.history_cursor] = current;
+            state.history_filled = min(state.history_filled + 1u, energy_stride);
             var delayed = current;
-            if (state.energy_filled > delay_low + 1u) {
-                let low = (state.energy_cursor + energy_stride - delay_low) % energy_stride;
+            if (state.history_filled > delay_low + 1u) {
+                let low = (state.history_cursor + energy_stride - delay_low) % energy_stride;
                 let high = (low + energy_stride - 1u) % energy_stride;
                 delayed = mix(auxiliary.history[energy_offset + low],
                     auxiliary.history[energy_offset + high], delay_fraction);
@@ -311,17 +438,30 @@ fn resonate(@builtin(global_invocation_id) id: vec3<u32>) {
             } else {
                 state.paired_energy = 0.5 * (current + delayed);
             }
-            state.energy_cursor = (state.energy_cursor + 1u) % energy_stride;
+            state.history_cursor = (state.history_cursor + 1u) % energy_stride;
         }
     }
     state.oscillator /= max(length(state.oscillator), 0.000001);
 
-    if (decay_exponent * state.processed_samples < 16.0) {
+    // Keep enough age for the oldest interpolated tap to reach the settled response.
+    let age_limit = 16.0 + select(0.0,
+        decay_exponent * (oldest_delay + f32(history_step)), coherent_measurement);
+    if (decay_exponent * state.processed_samples < age_limit) {
         state.processed_samples += f32(new_count);
     }
     let previous = spectrum[bin];
     var amplitude = 0.0;
-    if (pair_measurement) {
+    if (coherent_measurement) {
+        let tuning = ResonatorFilter(rotation, phase, decay_exponent, input_weight);
+        var signed_mix = 0.0;
+        if (show_signed_pulse) {
+            // Fade to coherent magnitude before faster pulses alias on screen.
+            signed_mix = 1.0 - smoothstep(0.7 * params.resonator.w, params.resonator.w, frequency);
+        }
+        amplitude = 2.0 * coherent_amplitude(
+            state, tuning, phasor_history, quarter_delay, window, signed_mix,
+        );
+    } else if (pair_measurement) {
         amplitude = sqrt(state.paired_energy);
     } else if (params.resonator.z > 1.5) {
         amplitude = position_velocity_magnitude(
@@ -340,7 +480,7 @@ fn resonate(@builtin(global_invocation_id) id: vec3<u32>) {
     let level = clamp((db - db_range.x) / db_span, 0.0, 1.0);
     var measured = level;
     var envelope_state = measured;
-    if (!reset) {
+    if (!reset && !show_signed_pulse) {
         let elapsed_seconds = f32(params.resonator_stream.x) / params.sample_rate;
         let decay_db_per_second =
             params.resonator_decay.x / max(params.resonator_decay.y, 0.001);

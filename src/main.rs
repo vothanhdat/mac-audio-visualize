@@ -209,6 +209,8 @@ impl ApplicationHandler for App {
         self.controls_window = Some(controls_window);
         self.gpu = Some(gpu);
         self.sync_visualizer_shape(event_loop, true);
+        #[cfg(target_os = "macos")]
+        window_state::enable_button_auto_hide(&window);
         window.set_visible(true);
         let refresh_millihertz = window
             .current_monitor()

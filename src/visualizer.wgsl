@@ -545,13 +545,13 @@ fn palette_color(bin_t: f32) -> vec3<f32> {
     return color;
 }
 
-fn flat_bar_light(bin_t: f32, energy: f32, response: f32) -> vec3<f32> {
+fn flat_bar_light(bin_t: f32, energy: f32, brightness: f32, response: f32) -> vec3<f32> {
     let frequency_color = palette_color(bin_t);
     let white_hot = smoothstep(0.70, 1.0, energy) * 0.88;
     let onset = response * params.frequency_range.w;
     let transient_white = clamp(onset * 0.10, 0.0, 0.12);
     let luminous_color = mix(frequency_color, vec3(1.0), max(white_hot, transient_white));
-    let energy_glow = mix(params.visual.x, params.visual.y, energy * energy);
+    let energy_glow = mix(params.visual.x, params.visual.y, brightness * brightness);
     let transient_glow = 1.0 + onset * 1.35;
     return luminous_color * energy_glow * transient_glow;
 }
@@ -567,15 +567,15 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     let pitch = channel_pitch();
     let width = max(pitch - params.frequency_range.z, 0.5);
     let x_px = bar_center_x(bin) - width * 0.5 + corner.x * width;
-    let detailed = spectrum[bin].x;
-    let response = auxiliary[HIGHLIGHT_OFFSET + bin].w;
-    let displayed = detailed;
+    let displayed = spectrum[bin].x;
+    let lighting = auxiliary[HIGHLIGHT_OFFSET + bin];
+    let brightness = clamp(displayed + lighting.x, 0.0, 1.0);
     let y_px = bar_y(corner.y, displayed, instance);
 
     var out: FlatBarOut;
     out.position = vec4(x_px / params.resolution.x * 2.0 - 1.0, 1.0 - y_px / params.resolution.y * 2.0, 0.0, 1.0);
     out.uv = corner;
-    out.light = flat_bar_light(f32(bin) / f32(params.bin_count - 1u), detailed, response);
+    out.light = flat_bar_light(f32(bin) / f32(params.bin_count - 1u), displayed, brightness, lighting.w);
     out.reflection_alpha = reflection_alpha(corner.y, instance);
     return out;
 }
@@ -713,7 +713,7 @@ fn spiral_vs(
         radius = base_radius + out.bar_distance * value * half_height;
         let bin_t = f32(bin) / f32(max(params.bin_count - 1u, 1u));
         let highlight = auxiliary[HIGHLIGHT_OFFSET + bin].w;
-        out.light = vec4(flat_bar_light(bin_t, value, highlight), 0.92);
+        out.light = vec4(flat_bar_light(bin_t, value, value, highlight), 0.92);
     }
     let pixel = center + radius * vec2(sin(angle), -cos(angle));
     out.position = vec4(pixel / params.resolution * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0);
@@ -819,8 +819,10 @@ fn glow_vs(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     let corner = corners[vertex];
     let bin = spectrum_bin(instance);
     let energy = spectrum[bin].x;
+    let lighting = auxiliary[HIGHLIGHT_OFFSET + bin];
+    let brightness = clamp(energy + lighting.x, 0.0, 1.0);
     var out: BarOut;
-    if (energy <= 0.45) {
+    if (brightness <= 0.45) {
         // The original fragment's smoothstep is exactly zero here.
         out.position = vec4(2.0, 2.0, 0.0, 1.0);
         return out;
@@ -834,9 +836,9 @@ fn glow_vs(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
 
     out.position = vec4(x_px / params.resolution.x * 2.0 - 1.0, 1.0 - y_px / params.resolution.y * 2.0, 0.0, 1.0);
     out.uv = corner;
-    out.energy = energy;
+    out.energy = brightness;
     out.bin_t = f32(bin) / f32(params.bin_count - 1u);
-    out.response = auxiliary[HIGHLIGHT_OFFSET + bin].w;
+    out.response = lighting.w;
     out.reflection_alpha = reflection_alpha(corner.y, instance);
     out.transient = out.response;
     return out;

@@ -8,8 +8,9 @@ and WGSL.
 The optional transparent-background mode renders normally onto opaque black,
 then a GPU compositor converts RGB light intensity into a clean premultiplied
 alpha channel. It is disabled by default; the detached controls stay opaque.
-The visualizer uses a hidden, transparent macOS title bar: the traffic-light
-buttons remain available and dragging anywhere in the canvas moves the window.
+The visualizer uses a transparent macOS title bar. The traffic-light buttons
+appear when you hover over the top-left corner and hide when you leave it.
+Dragging the canvas moves the window.
 It can be as short as 60 points (320 wide) for a thin spectrum strip.
 The visualizer and controls windows reopen where you left them, at the same
 size. Their positions are saved half a second after a move or resize and when
@@ -162,6 +163,12 @@ two-stage resonators, and transient assistance have been removed. Old DFT
 profiles migrate to the resonator bank; obsolete fields are ignored when loading
 and omitted on the next settings save. Other saved settings are retained.
 
+**UI → Spectral contrast** compares each bar to a smoothed spectrum. In Flat,
+it brightens bars above the local baseline and dims bars below it. Bar and
+peak heights stay the same. In Spiral, it changes bar height. Each mode saves
+its own **Smoothing width** and **Contrast multiplier**. Set the multiplier to
+**1×** to bypass the effect.
+
 Choose **UI → Render mode → Spiral** to wrap the spectrum clockwise from the
 lowest frequency near the center to the highest near the edge. In windowed
 mode, the window becomes square in Spiral and returns to its previous size and
@@ -301,8 +308,8 @@ can add up to three visual frames of FFT response delay.
   measurements, one current and one delayed by a quarter-cycle at that bin:
   `A = sqrt((E_now + E_delayed) / 2)`, where `E = x² + (v/ω)²` after calibration.
   Energy history is updated at each audio sample, with linear interpolation for
-  fractional delays. Only this mode allocates the history; changing the range,
-  multirate stages, or measurement resizes/releases it as needed. The second
+  fractional delays. The pair modes allocate history on demand, based on the
+  frequency range and active multirate stages. The second
   measurement is 5 ms old at 50 Hz and 15.625 ms old at 16 Hz. Fresh measurements
   still contribute immediately, but averaging can soften onset and extend tails.
   It targets phase-related energy ripple rather than guaranteeing less noise
@@ -312,6 +319,42 @@ can add up to three visual frames of FFT response delay.
   It does not measure velocity. Fractional delay interpolates displacement before
   squaring; its response can still vary during transients or for off-center tones.
   It shares the on-demand quarter-cycle history and its timing tradeoff.
+  **Coherent three-point (0, π/2, π)** combines phase-corrected phasors from now,
+  a quarter-cycle ago, and a half-cycle ago with weights ¼, ½, and ¼ before
+  taking magnitude. An on-bin tone adds in phase, while detuned components can
+  partially cancel as they rotate between taps. This can reduce leakage from
+  some tones, with nearby-tone separation still governed mainly by Q. At 50 Hz
+  the oldest tap is 10 ms old, which can soften attacks and extend tails.
+  **Coherent five-point (full cycle)** uses quarter-cycle spacing from 0 to 2π
+  and weights 1:4:6:4:1 before taking magnitude. Its ideal response applies the
+  three-point weights twice, deepening attenuation at the same offsets while
+  keeping the on-bin level. At 20 Hz the oldest tap is 50 ms old, which can make
+  bass attacks softer and tails longer than in three-point mode.
+  **Coherent nine-point (two cycles)** applies the five-point weights twice,
+  using nine quarter-cycle-spaced readings with weights 1:8:28:56:70:56:28:8:1.
+  Its ideal response doubles the five-point attenuation in dB at the same
+  offsets. The oldest tap is 100 ms old at 20 Hz, which can soften displayed
+  bass attacks and lengthen tails.
+  **Coherent thirteen-point (three cycles)** and **Coherent seventeen-point
+  (four cycles)** extend the same quarter-cycle spacing and binomial weights.
+  At 20 Hz their oldest taps are 150 ms and 200 ms old.
+  **Coherent adaptive (1–4 cycles)** and **Coherent adaptive (1–5 cycles)** use
+  the five-point window through 100 Hz and reach the selected cycle count at
+  1 kHz. Between those frequencies the analyzer blends the magnitudes of
+  neighboring cycle counts on a logarithmic frequency scale.
+  **Half-cycle difference (0, π)** uses only the two endpoints. It subtracts
+  the half-cycle-old reading in both quadratures, equivalent to averaging the
+  two phase-aligned phasors. A steady on-bin tone keeps its level at zero
+  crossings. The two endpoints can cancel an upper octave more strongly than
+  the three-point weights, with the same oldest-tap delay and weaker rejection
+  at some other offsets.
+  **Signed half-cycle difference (0, π)** uses `(x_now − x_half_cycle_ago) / 2`
+  on the real position. The bar shows the positive half of each cycle and drops
+  to the floor on the negative half. Resonator-only bars follow this value
+  directly in the pulse range, bypassing output decay and bar gravity. The
+  signed reading fades to coherent magnitude as the bin approaches half the
+  effective display frame rate. This keeps higher-frequency pulses from
+  showing up as slower flashes through display sampling.
 - **Resonator cascade (per note)** is an experimental CPU analyzer on a fixed
   note grid tuned to A4 = 440 Hz. **Bins per note** sets its resolution: 1
   (semitones), 2 (half-semitones), 4 (quarter-tones), or 8 (eighth-tones); each
@@ -475,6 +518,10 @@ full streaming short-burst release in both measurement modes.
 
 Quarter-cycle pairing is checked through the production Metal shader against an
 independent fractional-delay energy reference and subsequent release frames.
+The coherent measurement checks cover on-bin levels across sample rates,
+empty updates, resets, and upper-octave rejection at integer and fractional delays.
+The signed mode check follows a 20 Hz tone through both the resonator and
+display shaders and verifies stable 80 Hz output at 60 fps.
 
 ## WaveAudio — separate waveform app
 
